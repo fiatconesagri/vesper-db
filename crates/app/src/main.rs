@@ -1,0 +1,464 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
+mod active_appearance;
+mod active_locale;
+mod agent_direct;
+pub mod agents;
+#[cfg(target_os = "macos")]
+mod app_menu;
+pub mod call;
+mod i18n;
+mod inline_video;
+#[cfg(test)]
+mod layout_guard;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod linux_browser;
+#[cfg(target_os = "linux")]
+mod linux_install;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod linux_park;
+mod linux_update;
+mod main_window;
+pub mod notify;
+mod quit;
+mod settings;
+mod views;
+
+pub use state::*;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use directories::ProjectDirs;
+use gpui_kit::*;
+use store::Store;
+
+use crate::app_state::{AppState, Mode};
+use crate::call::remote_command::{
+    ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
+};
+use views::shell::{AppShell, OpenTarget, Startup, bind_keys};
+
+const LINUX_APP_ID: &str = "rusty-teams";
+const VERSION_MARKER: &str = concat!("teams-build:", env!("TEAMS_BUILD_VERSION"));
+const HTTP_USER_AGENT: &str = "teams-linux";
+const WINDOW_WIDTH: f32 = 1240.;
+const WINDOW_HEIGHT: f32 = 820.;
+const WINDOW_MIN_WIDTH: f32 = 640.;
+const WINDOW_MIN_HEIGHT: f32 = 480.;
+const ENDPOINT_UNREGISTER_TIMEOUT: Duration = Duration::from_millis(800);
+const SINGLE_INSTANCE_NAME: &str = "rusty-teams";
+#[cfg(windows)]
+const WEBVIEW_FOLDER: &str = "WebView2";
+#[cfg(windows)]
+const DEMO_WEBVIEW_FOLDER: &str = "rusty-teams-demo-WebView2";
+
+#[derive(Default)]
+struct Arguments {
+    demo: bool,
+    read_only: bool,
+    database: Option<PathBuf>,
+    endpoint: Option<String>,
+    open_target: Option<OpenTarget>,
+    switcher_query: Option<String>,
+    composer_text: Option<String>,
+    reply_to_last: bool,
+    channels_tab: bool,
+    autostart: bool,
+    demo_sync: Option<Duration>,
+    remote_command: Option<RemoteCommand>,
+    refused_org: Option<String>,
+}
+
+fn parse_arguments() -> Arguments {
+    let mut arguments = Arguments::default();
+    let mut input = std::env::args().skip(1);
+    while let Some(flag) = input.next() {
+        match flag.as_str() {
+            "--demo" => arguments.demo = true,
+            "--read-only" => arguments.read_only = true,
+            "--switcher" => {
+                arguments.switcher_query.get_or_insert_with(String::new);
+            }
+            "--query" => arguments.switcher_query = input.next(),
+            "--type" => arguments.composer_text = input.next(),
+            "--reply-last" => arguments.reply_to_last = true,
+            "--channels-tab" => arguments.channels_tab = true,
+            autostart::AUTOSTART_FLAG => arguments.autostart = true,
+            "--demo-sync" => {
+                arguments.demo_sync = input
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .map(Duration::from_secs_f32)
+            }
+            JOIN_FLAG => arguments.remote_command = input.next().map(RemoteCommand::Join),
+            HANG_UP_FLAG => arguments.remote_command = Some(RemoteCommand::HangUp),
+            ADMIT_ALL_FLAG => arguments.remote_command = Some(RemoteCommand::AdmitAll),
+            UNMUTE_FLAG => arguments.remote_command = Some(RemoteCommand::Unmute),
+            CALL_FLAG => {
+                arguments.remote_command =
+                    input.next().and_then(|text| RemoteCommand::decode(&text))
+            }
+            "--database" => arguments.database = input.next().map(PathBuf::from),
+            "--endpoint" => arguments.endpoint = input.next(),
+            "--open" => {
+                arguments.open_target = input
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .map(OpenTarget::Chat)
+            }
+            app_base::orgs::OPEN_CONVERSATION_FLAG => {
+                arguments.open_target = input.next().map(OpenTarget::Conversation)
+            }
+            app_base::orgs::REFUSED_ORG_FLAG => arguments.refused_org = input.next(),
+            "--open-channel" => {
+                arguments.open_target = input
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .map(OpenTarget::Channel)
+            }
+            _ => {}
+        }
+    }
+    arguments
+}
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+fn data_path(name: &str) -> PathBuf {
+    ProjectDirs::from("", "", store::DATA_DIR_NAME)
+        .map(|directories| directories.data_local_dir().join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn transport(
+    endpoint: Option<&str>,
+    database: Option<&std::path::Path>,
+    #[cfg(windows)] sign_in_title: String,
+) -> Arc<dyn session::Transport> {
+    #[cfg(windows)]
+    if endpoint.is_none() {
+        let user_data_folder = match database.and_then(std::path::Path::parent) {
+            Some(directory) => directory.join(WEBVIEW_FOLDER),
+            None => data_path(WEBVIEW_FOLDER),
+        };
+        inline_video::configure(user_data_folder.clone());
+        let transport = webview::start(webview::HostConfig {
+            user_data_folder,
+            window_title: sign_in_title,
+            log: |line| app_base::diagnostics::record(line),
+        });
+        task_dialog::install_host(transport.clone());
+        return transport;
+    }
+    #[cfg(not(windows))]
+    let _ = database;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if endpoint.is_none() {
+        return linux_browser::start(session::DEFAULT_ENDPOINT);
+    }
+    Arc::new(session::CdpTransport::new(
+        endpoint.unwrap_or(session::DEFAULT_ENDPOINT),
+    ))
+}
+
+fn main_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+    let mut options = views::title_bar::window_options();
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT)));
+    options.app_id = Some(LINUX_APP_ID.to_owned());
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some(APP_NAME.into());
+    }
+    options
+}
+
+const STORE_OPEN_ATTEMPTS: u32 = 20;
+const STORE_OPEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn open_store(path: &std::path::Path) -> Store {
+    for _ in 1..STORE_OPEN_ATTEMPTS {
+        match Store::open(path) {
+            Ok(store) => return store,
+            Err(_) => std::thread::sleep(STORE_OPEN_INTERVAL),
+        }
+    }
+    Store::open(path).expect("cache database")
+}
+
+fn main() {
+    session::ensure_crypto_provider();
+    app_base::version::set_build_version(VERSION_MARKER.trim_start_matches("teams-build:"));
+    if let Some(key) = option_env!("TEAMS_RELEASE_PUBLIC_KEY").filter(|key| !key.is_empty())
+        && let Err(error) = app_base::release_signature::set_public_keys(key)
+    {
+        log::error!("release public key unusable, updates stay off: {error}");
+    }
+    if let Some(tag) = option_env!("TEAMS_RELEASE_TAG") {
+        app_base::version::set_release_tag(tag);
+    }
+    crash_log::install(
+        app_base::support::crash_log_path().unwrap_or_else(|| data_path(crash_log::CRASH_LOG_FILE)),
+    );
+    app_base::native_dumps::install(
+        data_path("native-dumps"),
+        app_base::support::crash_log_path().unwrap_or_else(|| data_path(crash_log::CRASH_LOG_FILE)),
+    );
+    diagnostics::install(
+        app_base::support::diagnostics_log_path()
+            .unwrap_or_else(|| data_path(diagnostics::DIAGNOSTICS_FILE)),
+    );
+    let _ = diagnostics::enable_from_override();
+    store::report_slow_locks_to(|message| diagnostics::record(message));
+    #[cfg(target_os = "linux")]
+    app_base::linux_fonts::hide_system_color_emoji();
+    let arguments = parse_arguments();
+    if !arguments.demo && arguments.database.is_none() {
+        let relaunch_value = std::env::var(updater::RELAUNCH_ENV).ok();
+        if let Some(value) = &relaunch_value {
+            updater::wait_for_previous_exit(value);
+        }
+        let relaunched = relaunch_value.is_some();
+        let command = arguments
+            .remote_command
+            .as_ref()
+            .map(RemoteCommand::encode)
+            .unwrap_or_default();
+        if single_instance::claim(SINGLE_INSTANCE_NAME, relaunched, &command)
+            == single_instance::Claim::Forwarded
+        {
+            return;
+        }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    updater::clean_up_old_binary();
+    let mode = Mode {
+        demo: arguments.demo,
+        read_only: arguments.read_only,
+        demo_sync: arguments.demo_sync,
+    };
+    #[cfg(windows)]
+    if arguments.demo {
+        inline_video::configure(std::env::temp_dir().join(DEMO_WEBVIEW_FOLDER));
+    }
+    let orgs = if arguments.demo {
+        app_base::orgs::Orgs::default()
+    } else {
+        app_base::orgs::Orgs::path()
+            .map(|path| app_base::orgs::Orgs::load(&path))
+            .unwrap_or_default()
+    };
+    let store = if arguments.demo {
+        let store = Store::open_in_memory().expect("in-memory store");
+        demo::seed(&store);
+        store
+    } else {
+        let path = arguments
+            .database
+            .clone()
+            .unwrap_or_else(|| data_path(&orgs.database_file()));
+        open_store(&path)
+    };
+    let store = Arc::new(store);
+    let stored_diag = store
+        .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
+        .ok()
+        .flatten();
+    diagnostics::load_enabled_from_store(stored_diag.as_deref());
+    let ui_locale = app_base::ui_locale::effective_locale(app_base::ui_locale::load(&store));
+    app_base::ui_locale::apply_locale(ui_locale);
+    let call_reports = app_call_model::report::load_enabled(&store);
+    app_base::support::record_startup_client_line(
+        env!("CARGO_PKG_VERSION"),
+        ui_locale,
+        crate::data::me(&store).is_some(),
+        call_reports,
+    );
+    #[cfg(windows)]
+    let sign_in_title = format!(
+        "{} - {}",
+        app_base::APP_NAME,
+        app_base::ui_locale::tr("auth.sign_in")
+    );
+    let user_input = user_activity::UserInput::new();
+    let receiver = (!arguments.demo).then(|| {
+        let (ui_events, ui_receiver) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if orgs.active_guest().is_none() {
+            linux_browser::close_guest_logins_on_start(
+                orgs.list
+                    .iter()
+                    .filter(|org| org.guest)
+                    .map(|org| org.id.clone())
+                    .collect(),
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        linux_browser::attach_ui_events(ui_events.clone());
+        #[cfg(windows)]
+        let transport = transport(
+            arguments.endpoint.as_deref(),
+            arguments.database.as_deref(),
+            sign_in_title.clone(),
+        );
+        #[cfg(not(windows))]
+        let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
+        let activity = user_activity::track(user_input.clone());
+        let guest_tenant = orgs.active_guest().map(|org| org.id.clone());
+        let mut backend_events = backend::start(
+            store.clone(),
+            transport,
+            !arguments.read_only,
+            activity,
+            guest_tenant,
+            arguments.refused_org.clone(),
+        );
+        app_base::runtime::handle().spawn(async move {
+            while let Some(event) = backend_events.recv().await {
+                if ui_events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        ui_receiver
+    });
+
+    let startup_zoom = appearance::load(&store).zoom;
+    let platform = zoom::wrap(gpui_kit::platform::current_platform(false), startup_zoom);
+    let mut application = Application::with_platform(platform);
+    if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
+        application = application.with_http_client(Arc::new(http_client));
+    }
+    // A Dock click with no window open reopens the main window closed into the tray.
+    // GPUI runs this callback outside an update, so `show`'s deferred work would wait
+    // for the next unrelated update. A spawned task runs it in its own update.
+    #[cfg(target_os = "macos")]
+    application.on_reopen(|cx| {
+        cx.spawn(async |cx| cx.update(main_window::show)).detach();
+    });
+
+    application
+        .with_assets(app_base::assets::AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.on_app_quit(|_| {
+                // On macOS `run` never returns (NSApp terminates the process), so the
+                // cleanup after it never runs. Stop the managed Chrome here instead.
+                #[cfg(target_os = "macos")]
+                linux_browser::stop();
+                updater::exit_after_grace();
+                async {}
+            })
+            .detach();
+            theme::load_fonts(cx);
+            active_appearance::install(&store, cx);
+            active_locale::install(&store, cx);
+            theme::apply(cx);
+            #[cfg(target_os = "macos")]
+            app_menu::bind_keys(cx);
+            bind_keys(cx);
+            let state = cx.new(|_| {
+                let mut state = AppState::new(store, mode);
+                state.start_on_channels = arguments.channels_tab;
+                state.orgs = orgs;
+                state.refused_org = arguments.refused_org.clone();
+                state
+            });
+            views::shell::install_globals(&state, user_input, cx);
+            #[cfg(target_os = "macos")]
+            app_menu::install(state.clone(), cx);
+            agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
+            agents::install(state.clone(), cx);
+            agent_direct::install(state.clone(), cx);
+            if arguments.demo {
+                demo::start_session(&state, cx);
+            }
+            if let Some(mut receiver) = receiver {
+                let state = state.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(event) = receiver.recv().await {
+                        let kind = event.kind();
+                        let started = std::time::Instant::now();
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        linux_browser::note_backend_event(&event);
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        if let backend::BackendEvent::GuestOrgRefused(tenant_id) = &event
+                            && !state.read_with(cx, |state, _| state.call.is_some())
+                            && linux_browser::request_guest_sign_in(tenant_id)
+                        {
+                            continue;
+                        }
+                        state.update(cx, |state, cx| state.apply(event, cx));
+                        app_base::diagnostics::record_if_slow(&kind, started.elapsed());
+                    }
+                })
+                .detach();
+            }
+
+            // The main window decides when to quit (see `main_window`): closing it into
+            // the tray leaves the app running without windows.
+            cx.set_quit_mode(QuitMode::Explicit);
+            // The command line only applies to the first window, not to one reopened from the tray.
+            let first_open = std::cell::Cell::new(Some((
+                arguments.open_target,
+                Startup {
+                    switcher_query: arguments.switcher_query,
+                    composer_text: arguments.composer_text,
+                    reply_to_last: arguments.reply_to_last,
+                    launched_by_autostart: arguments.autostart,
+                },
+            )));
+            main_window::install(
+                move |cx| {
+                    let (open_target, startup) = first_open.take().unwrap_or_default();
+                    let state = state.clone();
+                    let opened =
+                        gpui_kit::open_window(main_window_options(cx), cx, move |window, cx| {
+                            cx.new(|cx| AppShell::new(state, open_target, startup, window, cx))
+                        });
+                    match opened {
+                        Ok((handle, _)) => Some(handle.into()),
+                        Err(error) => {
+                            log::error!("failed to open the main window: {error}");
+                            None
+                        }
+                    }
+                },
+                cx,
+            )
+            .expect("failed to open window");
+            cx.on_window_closed(|cx, closed| {
+                if main_window::note_closed(closed, cx) {
+                    cx.quit();
+                }
+            })
+            .detach();
+            #[cfg(target_os = "linux")]
+            if !arguments.demo {
+                linux_install::start(cx);
+            }
+            if !arguments.demo {
+                linux_update::start(cx);
+            }
+            if !arguments.autostart {
+                cx.activate(true);
+            }
+            cx.spawn(async move |cx| {
+                loop {
+                    app_base::native_dumps::heartbeat();
+                    cx.background_executor().timer(HEARTBEAT_INTERVAL).await;
+                }
+            })
+            .detach();
+        });
+    presence_link::unregister_on_exit(ENDPOINT_UNREGISTER_TIMEOUT);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    linux_browser::stop();
+    #[cfg(windows)]
+    updater::exit_now();
+}

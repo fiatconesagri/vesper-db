@@ -1,0 +1,379 @@
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::config::{Config, Engine, Platform};
+use crate::error::BrowserError;
+
+#[derive(Debug, Clone)]
+pub struct LaunchRequest {
+    pub headless: bool,
+    pub start_urls: Vec<String>,
+}
+
+pub trait Launcher: Send + Sync {
+    fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError>;
+    fn kill_listener(&self, port: u16) -> Result<(), BrowserError>;
+
+    /// Lets the browser on `port` quit cleanly and returns once it is gone.
+    fn terminate_listener(&self, port: u16) -> Result<(), BrowserError> {
+        self.kill_listener(port)
+    }
+}
+
+pub struct ArgumentSpec<'a> {
+    pub port: u16,
+    pub profile: &'a str,
+    pub headless: bool,
+    pub user_agent: &'a str,
+    pub start_urls: &'a [String],
+}
+
+const HEADLESS_MEMORY_FLAGS: [&str; 10] = [
+    "--disable-features=Translate,MediaRouter,OptimizationHints,WebUIOmniboxPopup,WebUIOmniboxAimPopup",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
+    "--disable-extensions",
+    "--disable-gpu",
+];
+
+pub fn chrome_arguments(spec: &ArgumentSpec) -> Vec<String> {
+    let mut arguments = vec![
+        format!("--remote-debugging-port={}", spec.port),
+        format!("--user-data-dir={}", spec.profile),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+    ];
+    if spec.headless {
+        arguments.extend([
+            "--headless=new".into(),
+            format!("--user-agent={}", spec.user_agent),
+            "--window-size=1400,1000".into(),
+        ]);
+        arguments.extend(HEADLESS_MEMORY_FLAGS.iter().map(|flag| (*flag).to_owned()));
+    }
+    arguments.extend(spec.start_urls.iter().cloned());
+    arguments
+}
+
+/// Firefox keeps its own user agent: headless Firefox does not mark itself, so Microsoft accepts it.
+pub fn firefox_arguments(spec: &ArgumentSpec) -> Vec<String> {
+    let mut arguments = vec![
+        format!("--remote-debugging-port={}", spec.port),
+        "--profile".into(),
+        spec.profile.into(),
+        "--no-remote".into(),
+    ];
+    if spec.headless {
+        arguments.extend(["--headless".into(), "--window-size=1400,1000".into()]);
+    }
+    arguments.extend(spec.start_urls.iter().cloned());
+    arguments
+}
+
+/// Prefs for the app's own Firefox profile: no first-run pages, no restored tabs, no quit prompts,
+/// no Safe Mode.
+const FIREFOX_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("browser.warnOnQuit", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+// A browser the app stopped hard counts as a startup crash; Safe Mode would hang a headless start.
+user_pref("toolkit.startup.max_resumed_crashes", -1);
+user_pref("zen.welcome-screen.seen", true);
+"#;
+
+fn write_firefox_prefs(profile: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(profile)?;
+    std::fs::write(Path::new(profile).join("user.js"), FIREFOX_PREFS)
+}
+
+pub fn user_agent(platform: Platform, major: u32) -> String {
+    let system = match platform {
+        Platform::Linux => "X11; Linux x86_64",
+        Platform::Macos => "Macintosh; Intel Mac OS X 10_15_7",
+        Platform::Windows | Platform::Wsl => "Windows NT 10.0; Win64; x64",
+    };
+    format!(
+        "Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+}
+
+pub(crate) fn major_from_directory_names<'a>(names: impl Iterator<Item = &'a str>) -> Option<u32> {
+    names
+        .filter_map(|name| {
+            let parts: Vec<&str> = name.split('.').collect();
+            let numeric = parts.len() == 4 && parts.iter().all(|part| part.parse::<u32>().is_ok());
+            numeric.then(|| parts[0].parse::<u32>().ok())?
+        })
+        .max()
+}
+
+/// The Chromium major from `--version`. Forks print their own version first, as in
+/// "Helium 0.21.3.1 (Chromium 157.0.8103.78)", so the highest major wins.
+pub(crate) fn major_from_version_output(output: &str) -> Option<u32> {
+    output
+        .split(|character: char| character.is_whitespace() || character == '(' || character == ')')
+        .filter(|word| word.contains('.'))
+        .filter_map(|word| word.split('.').next()?.parse::<u32>().ok())
+        .max()
+}
+
+const FALLBACK_MAJOR: u32 = 150;
+
+/// Marker directory used by `app_base::linux_fonts::hide_system_color_emoji`.
+/// Only that app-generated conf must be cleared for Chrome; a user-provided
+/// `FONTCONFIG_FILE` / `FONTCONFIG_PATH` stays inherited.
+const APP_EMOJI_FONTCONFIG_MARKER: &str = "fontconfig-emoji";
+
+fn is_app_emoji_fontconfig(value: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(value)
+        .components()
+        .any(|component| component.as_os_str() == APP_EMOJI_FONTCONFIG_MARKER)
+}
+
+fn strip_app_fontconfig(command: &mut Command) {
+    for key in app_fontconfig_keys(|key| std::env::var_os(key)) {
+        command.env_remove(key);
+    }
+}
+
+fn app_fontconfig_keys(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<&'static str> {
+    ["FONTCONFIG_FILE", "FONTCONFIG_PATH"]
+        .into_iter()
+        .filter(|key| lookup(key).is_some_and(|value| is_app_emoji_fontconfig(&value)))
+        .collect()
+}
+
+fn chrome_major(platform: Platform, executable: &Path) -> u32 {
+    let detected = match platform {
+        Platform::Linux | Platform::Macos => {
+            let mut command = crate::host::command(executable);
+            strip_app_fontconfig(&mut command);
+            command.arg("--version").output().ok().and_then(|output| {
+                major_from_version_output(&String::from_utf8_lossy(&output.stdout))
+            })
+        }
+        Platform::Windows | Platform::Wsl => executable
+            .parent()
+            .and_then(|parent| std::fs::read_dir(parent).ok())
+            .and_then(|entries| {
+                let names: Vec<String> = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                major_from_directory_names(names.iter().map(String::as_str))
+            }),
+    };
+    detected.unwrap_or(FALLBACK_MAJOR)
+}
+
+pub struct SystemLauncher {
+    config: Config,
+}
+
+impl SystemLauncher {
+    pub fn new(config: Config) -> SystemLauncher {
+        SystemLauncher { config }
+    }
+}
+
+impl Launcher for SystemLauncher {
+    fn spawn(&self, request: &LaunchRequest) -> Result<(), BrowserError> {
+        let executable = self.config.executable()?;
+        let arguments = match self.config.engine {
+            Engine::Chromium => {
+                let agent = user_agent(
+                    self.config.platform,
+                    chrome_major(self.config.platform, &executable),
+                );
+                chrome_arguments(&ArgumentSpec {
+                    port: self.config.port,
+                    profile: &self.config.profile,
+                    headless: request.headless,
+                    user_agent: &agent,
+                    start_urls: &request.start_urls,
+                })
+            }
+            Engine::Firefox => {
+                write_firefox_prefs(&self.config.profile)?;
+                firefox_arguments(&ArgumentSpec {
+                    port: self.config.port,
+                    profile: &self.config.profile,
+                    headless: request.headless,
+                    user_agent: "",
+                    start_urls: &request.start_urls,
+                })
+            }
+        };
+        let mut command = crate::host::command(&executable);
+        strip_app_fontconfig(&mut command);
+        command
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if self.config.platform == Platform::Wsl {
+            command.current_dir("/mnt/c");
+        }
+        detach(&mut command);
+        let mut child = command.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    fn kill_listener(&self, port: u16) -> Result<(), BrowserError> {
+        crate::process::kill_listener(self.config.platform, port)
+    }
+
+    fn terminate_listener(&self, port: u16) -> Result<(), BrowserError> {
+        crate::process::terminate_listener(self.config.platform, port)
+    }
+}
+
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec<'a>(headless: bool, urls: &'a [String]) -> ArgumentSpec<'a> {
+        ArgumentSpec {
+            port: 9222,
+            profile: r"C:\p\rusty-teams-chrome",
+            headless,
+            user_agent: "UA",
+            start_urls: urls,
+        }
+    }
+
+    #[test]
+    fn headless_arguments() {
+        let urls = vec!["https://teams.cloud.microsoft/".to_owned()];
+        let arguments = chrome_arguments(&spec(true, &urls));
+        assert_eq!(
+            &arguments[..7],
+            [
+                "--remote-debugging-port=9222",
+                r"--user-data-dir=C:\p\rusty-teams-chrome",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--headless=new",
+                "--user-agent=UA",
+                "--window-size=1400,1000",
+            ]
+        );
+        assert_eq!(&arguments[7..17], HEADLESS_MEMORY_FLAGS);
+        assert_eq!(arguments[17], "https://teams.cloud.microsoft/");
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument == "--process-per-site")
+        );
+    }
+
+    #[test]
+    fn visible_arguments_have_no_headless_flags_and_all_urls() {
+        let urls = vec!["https://a/".to_owned(), "https://b/".to_owned()];
+        let arguments = chrome_arguments(&spec(false, &urls));
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.contains("headless") || argument.contains("user-agent"))
+        );
+        assert_eq!(&arguments[4..], ["https://a/", "https://b/"]);
+    }
+
+    #[test]
+    fn firefox_arguments_use_bidi_port_own_profile_and_no_user_agent() {
+        let urls = vec!["https://teams.cloud.microsoft/".to_owned()];
+        let headless = firefox_arguments(&spec(true, &urls));
+        assert_eq!(
+            headless,
+            [
+                "--remote-debugging-port=9222",
+                "--profile",
+                r"C:\p\rusty-teams-chrome",
+                "--no-remote",
+                "--headless",
+                "--window-size=1400,1000",
+                "https://teams.cloud.microsoft/",
+            ]
+        );
+        let visible = firefox_arguments(&spec(false, &urls));
+        assert!(!visible.iter().any(|argument| argument.contains("headless")));
+    }
+
+    #[test]
+    fn user_agents_per_platform() {
+        assert!(user_agent(Platform::Wsl, 154).contains("Windows NT 10.0; Win64; x64"));
+        assert!(user_agent(Platform::Windows, 154).contains("Chrome/154.0.0.0"));
+        assert!(user_agent(Platform::Linux, 140).contains("X11; Linux x86_64"));
+        assert!(user_agent(Platform::Macos, 154).contains("Macintosh; Intel Mac OS X 10_15_7"));
+        assert!(user_agent(Platform::Macos, 154).contains("Chrome/154.0.0.0"));
+        assert!(!user_agent(Platform::Macos, 154).contains("Windows NT"));
+    }
+
+    #[test]
+    fn major_from_version_directories() {
+        let names = [
+            "154.0.8037.98",
+            "153.0.1.2",
+            "Dictionaries",
+            "chrome.exe",
+            "1.2.3",
+        ];
+        assert_eq!(major_from_directory_names(names.into_iter()), Some(154));
+        assert_eq!(major_from_directory_names(["x"].into_iter()), None);
+    }
+
+    #[test]
+    fn major_from_version_text() {
+        assert_eq!(
+            major_from_version_output("Google Chrome 154.0.8037.98 \n"),
+            Some(154)
+        );
+        assert_eq!(
+            major_from_version_output("Chromium 131.0.6778.85 snap"),
+            Some(131)
+        );
+        assert_eq!(
+            major_from_version_output("Helium 0.21.3.1 (Chromium 157.0.8103.78)\n"),
+            Some(157)
+        );
+        assert_eq!(major_from_version_output("nothing"), None);
+    }
+
+    #[test]
+    fn chrome_drops_only_app_emoji_fontconfig() {
+        let keys = app_fontconfig_keys(|key| match key {
+            "FONTCONFIG_FILE" => Some("/tmp/cache/fontconfig-emoji/fonts.conf".into()),
+            "FONTCONFIG_PATH" => Some("/etc/fonts".into()),
+            _ => None,
+        });
+        assert_eq!(keys, vec!["FONTCONFIG_FILE"]);
+        assert!(app_fontconfig_keys(|_| None).is_empty());
+    }
+}

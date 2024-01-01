@@ -1,0 +1,1561 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use chatsvc::TypingEvent;
+use chrono::{DateTime, Utc};
+use gpui_kit::*;
+use store::{ChatRecord, Sidebar, Store};
+use teams_core::{
+    ChatApp, ChatSection, ChatSectionSettings, CoreEvent, ImageRef, PinnedMessage, PresenceStatus,
+    ScheduledDraft,
+};
+
+use crate::backend::{BackendEvent, ConnectionState, Engine, LiveState};
+use crate::browser_sign_in::BrowserSignInState;
+use crate::call::{ActiveCall, CallLauncher, CallMedia, MissedCall, Rings};
+use crate::card_state::{CardState, TaskDialogState};
+use crate::data::{self, Directory};
+use crate::forward_selection::ForwardSelection;
+use crate::image_view_gallery::ViewerRequest;
+use crate::local_previews::{LocalPreview, load_local_previews};
+use crate::message_actions::{ForwardSource, SavedSet};
+use crate::notice::Notice;
+use crate::notify::LateArrivals;
+use crate::profile_state::{ProfileCache, ProfileRequest};
+use crate::translation::TranslationState;
+use crate::typing::TypingState;
+use calling::meeting::LiveMeeting;
+
+const COLLAPSED_META_KEY: &str = "ui.collapsed_sections";
+const RECENT_MESSAGES_FOR_TYPING: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickView {
+    Mentions,
+    Drafts,
+    Saved,
+}
+
+impl QuickView {
+    pub fn title(self) -> String {
+        match self {
+            QuickView::Mentions => app_base::ui_locale::tr("sidebar.quick_view.mentions"),
+            QuickView::Drafts => app_base::ui_locale::tr("sidebar.quick_view.drafts"),
+            QuickView::Saved => app_base::ui_locale::tr("sidebar.quick_view.saved"),
+        }
+    }
+
+    pub fn empty_text(self) -> String {
+        match self {
+            QuickView::Mentions => app_base::ui_locale::tr("sidebar.quick_view.mentions_empty"),
+            QuickView::Drafts => app_base::ui_locale::tr("sidebar.quick_view.drafts_empty"),
+            QuickView::Saved => app_base::ui_locale::tr("sidebar.quick_view.saved_empty"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    Chat(String),
+    Channel(String),
+}
+
+impl Selection {
+    pub fn conversation_id(&self) -> &str {
+        match self {
+            Selection::Chat(id) | Selection::Channel(id) => id,
+        }
+    }
+}
+
+pub enum AppEvent {
+    Sidebar,
+    Activity,
+    Selection,
+    Messages(String),
+    Images(Vec<String>),
+    Jump,
+    Status,
+    Directory,
+    Cards(String),
+    TaskDialog,
+    Typing,
+    LocalPreviews,
+    Outbox(String),
+    Scheduled,
+    Pins(String),
+    Saved,
+    CallHistory,
+    Translation,
+    Forward,
+    ForwardSelection,
+    ImageViewer,
+    StatusMessage,
+    CalendarEventPeek,
+    Settings(crate::settings_section::SettingsSection),
+    Profile,
+    Call,
+    Ring,
+    LiveMeeting,
+    MissedCall(MissedCall),
+    MeetingReminder,
+    MeetingChime,
+    CallTone(chatsvc::sounds::CallTone),
+    SoundSettings,
+    ChatSettings,
+    FollowedStatus {
+        user_id: String,
+        text: &'static str,
+    },
+    /// A new message in an org that is not open in this window.
+    OrgMessage(crate::org_watch::OrgMessage),
+    /// User-visible state changed and no more specific event applies.
+    /// Prefer [`AppState::changed`]. Plain `notify` stays for presence, typing,
+    /// and call timers/chrome (call windows still observe those).
+    Refresh,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mode {
+    pub demo: bool,
+    pub read_only: bool,
+    pub demo_sync: Option<std::time::Duration>,
+}
+
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub engine: Option<Arc<Engine>>,
+    pub sidebar: Sidebar,
+    pub favorite_ids: Vec<String>,
+    pub selection: Option<Selection>,
+    pub late_arrivals: LateArrivals,
+    pub acked_urgent: std::collections::HashSet<String>,
+    pub new_chat: bool,
+    pub new_chat_people: Vec<store::MemberRecord>,
+    pub connection: ConnectionState,
+    pub browser_sign_in: BrowserSignInState,
+    pub live: LiveState,
+    pub last_sync: Option<DateTime<Utc>>,
+    pub mode: Mode,
+    pub directory: Directory,
+    pub collapsed: HashSet<String>,
+    pub expanded_lists: HashSet<String>,
+    pub start_on_channels: bool,
+    /// The account's organizations and the one this window shows.
+    pub orgs: app_base::orgs::Orgs,
+    /// Chats with new messages per org that is not open, for the account menu badge.
+    pub org_unread: HashMap<String, HashSet<String>>,
+    /// Tenant id of the guest org this start left because Microsoft refused its sign-in; told once online.
+    pub refused_org: Option<String>,
+    /// A failed org restart is told once; the refused guest org asks for it again on every retry.
+    pub(crate) org_restart_failure_shown: bool,
+    pub pending_jump: Option<(String, String)>,
+    pub cards: CardState,
+    pub task_dialog: Option<TaskDialogState>,
+    pub bot_apps: HashMap<String, Vec<ChatApp>>,
+    pub bot_apps_pending: HashSet<String>,
+    pub notice: Option<Notice>,
+    pub connection_banner: crate::connection_banner::BannerTiming,
+    pub live_retry: Option<Arc<tokio::sync::Notify>>,
+    pub notice_count: u64,
+    pub followed_presence: Vec<crate::presence_follow::FollowedPerson>,
+    pub dismissed_absence_notices: std::collections::HashSet<String>,
+    pub followed_changes: Vec<(String, &'static str)>,
+    pub keep_unread: Option<String>,
+    pub restorable_deletes: crate::restorable_deletes::RestorableDeletes,
+    pub typing: TypingState,
+    typing_timer_running: bool,
+    pub(crate) sidebar_load: crate::sidebar_load::SidebarLoad,
+    pub(crate) warm_chats: crate::warm_chats::WarmChats,
+    pub local_previews: HashMap<String, LocalPreview>,
+    pub quick_view: Option<QuickView>,
+    pub manage_team: Option<crate::manage_team::ManageTeam>,
+    pub scheduled: Vec<ScheduledDraft>,
+    pub scheduled_polling: bool,
+    pub saved: SavedSet,
+    pub call_history: Vec<teams_core::CallLogEntry>,
+    pub calendar_events: Vec<chatsvc::CalendarEvent>,
+    pub calendar_event_peek_request: Option<chatsvc::CalendarEvent>,
+    /// Authorize URL while Google OAuth waits on the loopback redirect.
+    pub google_connect_pending: Option<String>,
+    /// Bumped on cancel so a late loopback result is discarded.
+    pub google_connect_generation: u64,
+    pub calendar_nudge: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    pub calls_list: crate::call::CallsList,
+    pub speed_dial: Vec<crate::call::SpeedDialEntry>,
+    pub pins: HashMap<String, Vec<PinnedMessage>>,
+    pub post_follows: crate::post_follow::PostFollows,
+    pub forward_request: Option<ForwardSource>,
+    pub forward_selection: Option<ForwardSelection>,
+    pub image_viewer_request: Option<ViewerRequest>,
+    pub own_status: PresenceStatus,
+    pub notifications_paused_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub own_email: String,
+    pub own_time_zone: Option<String>,
+    pub own_time_zone_requested: bool,
+    pub status_menu_open: bool,
+    pub status_message_request: bool,
+    pub profiles: ProfileCache,
+    pub profile_request: Option<ProfileRequest>,
+    pub call: Option<ActiveCall>,
+    pub held_call: Option<ActiveCall>,
+    pub call_end: Option<crate::call::end_screen::CallEndScreen>,
+    pub call_media: Option<Entity<CallMedia>>,
+    pub call_launcher: Option<Arc<CallLauncher>>,
+    pub call_count: u64,
+    pub call_share_sound: bool,
+    pub recording_policy: teams_core::RecordingPolicy,
+    pub allow_priority_messages: bool,
+    pub account_sounds: Option<chatsvc::sound_settings::SoundSettings>,
+    pub chat_settings: teams_core::ChatSettingsDocument,
+    pub markdown_mode: bool,
+    pub actions_on_right_click: bool,
+    pub demo_chat_desktop: HashMap<String, teams_core::DesktopNotifications>,
+    pub own_tenant: Option<String>,
+    pub call_share_motion: bool,
+    pub call_share_standout: bool,
+    pub call_report_enabled: bool,
+    pub call_view: crate::call::ViewSettings,
+    pub call_background: crate::call::BackgroundPick,
+    pub call_camera: calling::DeviceChoice,
+    pub call_input: calling::DeviceChoice,
+    pub call_output: calling::DeviceChoice,
+    pub call_mic: calling::MicSettings,
+    pub call_video_quality: calling::VideoQuality,
+    pub call_effects: calling::CameraEffects,
+    pub meet_now_pending: bool,
+    pub prejoin: Option<crate::call::PendingJoin>,
+    pub prejoin_count: u64,
+    pub join_options: crate::call::JoinOptions,
+    pub rsvp_send_response: bool,
+    pub meeting_toasts: crate::call::MeetingToasts,
+    pub demo_meetings: Vec<chatsvc::CalendarEvent>,
+    pub calendar_week: crate::call::week::CalendarWeek,
+    pub calendar_prefs: crate::call::calendar_prefs::CalendarPrefs,
+    pub regional_prefs: crate::regional::RegionalPrefs,
+    /// Month the mini month shows after the user moved it; `None` follows the grid.
+    pub calendar_mini_month: Option<chrono::NaiveDate>,
+    /// Calendar list groups expanded with Show all (this session only).
+    pub calendar_expanded_groups: Vec<String>,
+    /// Mailbox time zone name, written back unchanged with the work hours.
+    pub mailbox_time_zone: Option<String>,
+    /// Bumped when the hour grid should align to local «now» (open / Today / day-week span).
+    pub calendar_scroll_to_now: u64,
+    pub call_backgrounds: crate::call::BackgroundLibrary,
+    pub transfer_picker: Option<AnyView>,
+    pub transcript_panel: Option<AnyView>,
+    pub rings: Rings,
+    pub live_meetings: HashMap<String, LiveMeeting>,
+    pub live_refreshing: HashSet<String>,
+    pub translation: TranslationState,
+    pub section_changes: crate::section_actions::SectionChanges,
+}
+
+pub struct AppHandle(pub Entity<AppState>);
+
+impl Global for AppHandle {}
+
+impl EventEmitter<AppEvent> for AppState {}
+
+pub fn selection_for(sidebar: &Sidebar, conversation_id: &str) -> Option<Selection> {
+    if sidebar.chats.iter().any(|chat| chat.id == conversation_id) {
+        return Some(Selection::Chat(conversation_id.to_owned()));
+    }
+    sidebar
+        .teams
+        .iter()
+        .flat_map(|team| team.channels.iter())
+        .any(|channel| channel.id == conversation_id)
+        .then(|| Selection::Channel(conversation_id.to_owned()))
+}
+
+pub fn chat_title(chat: &ChatRecord) -> String {
+    chat.display_title()
+}
+
+pub fn selection_title(sidebar: &Sidebar, selection: &Selection) -> String {
+    match selection {
+        Selection::Chat(id) => sidebar
+            .chats
+            .iter()
+            .find(|chat| &chat.id == id)
+            .map(chat_title)
+            .unwrap_or_else(|| "Chat".to_owned()),
+        Selection::Channel(id) => sidebar
+            .teams
+            .iter()
+            .find_map(|team| {
+                team.channels
+                    .iter()
+                    .find(|channel| &channel.id == id)
+                    .map(|channel| format!("{} / {}", team.team.name, channel.name))
+            })
+            .unwrap_or_else(|| "Channel".to_owned()),
+    }
+}
+
+impl AppState {
+    /// Emit [`AppEvent::Refresh`] and notify observers.
+    ///
+    /// Use for state changes that filtered views (chat, list, shell, …) must see.
+    /// Keep plain `cx.notify()` for presence, typing, and call timers/chrome.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Refresh);
+        cx.notify();
+    }
+
+    pub fn new(store: Arc<Store>, mode: Mode) -> Self {
+        let sidebar = store.sidebar().unwrap_or_default();
+        let speed_dial = crate::call::speed_dial::load(&store);
+        let notifications_paused_until = crate::notify::pause::load(&store);
+        let chat_settings = teams_core::stored_chat_settings(&store);
+        let markdown_mode = crate::chat_settings_actions::stored_markdown_mode(&store);
+        let actions_on_right_click =
+            crate::chat_settings_actions::stored_actions_on_right_click(&store);
+        let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&store);
+        let regional_prefs = crate::regional_format::load_regional_prefs(&store);
+        let mut state = AppState {
+            store,
+            engine: None,
+            sidebar,
+            favorite_ids: Vec::new(),
+            selection: None,
+            late_arrivals: LateArrivals::default(),
+            acked_urgent: Default::default(),
+            new_chat: false,
+            new_chat_people: Vec::new(),
+            connection: if mode.demo {
+                ConnectionState::Online
+            } else {
+                ConnectionState::Connecting
+            },
+            browser_sign_in: crate::browser_sign_in::current(),
+            live: LiveState::Off,
+            last_sync: None,
+            mode,
+            directory: Directory::default(),
+            collapsed: HashSet::new(),
+            expanded_lists: HashSet::new(),
+            start_on_channels: false,
+            orgs: app_base::orgs::Orgs::default(),
+            org_unread: HashMap::new(),
+            refused_org: None,
+            org_restart_failure_shown: false,
+            pending_jump: None,
+            cards: CardState::default(),
+            task_dialog: None,
+            bot_apps: HashMap::new(),
+            bot_apps_pending: HashSet::new(),
+            notice: None,
+            connection_banner: Default::default(),
+            live_retry: None,
+            notice_count: 0,
+            followed_presence: Vec::new(),
+            dismissed_absence_notices: Default::default(),
+            followed_changes: Vec::new(),
+            keep_unread: None,
+            restorable_deletes: Default::default(),
+            typing: TypingState::default(),
+            typing_timer_running: false,
+            sidebar_load: Default::default(),
+            warm_chats: Default::default(),
+            local_previews: HashMap::new(),
+            quick_view: None,
+            manage_team: None,
+            scheduled: Vec::new(),
+            scheduled_polling: false,
+            saved: SavedSet::default(),
+            call_history: Vec::new(),
+            calendar_events: Vec::new(),
+            calendar_event_peek_request: None,
+            google_connect_pending: None,
+            google_connect_generation: 0,
+            calendar_nudge: None,
+            calls_list: crate::call::CallsList::default(),
+            speed_dial,
+            pins: HashMap::new(),
+            post_follows: Default::default(),
+            forward_request: None,
+            forward_selection: None,
+            image_viewer_request: None,
+            own_status: PresenceStatus::default(),
+            notifications_paused_until,
+            own_email: String::new(),
+            own_time_zone: None,
+            own_time_zone_requested: false,
+            status_menu_open: false,
+            status_message_request: false,
+            profiles: ProfileCache::new(),
+            profile_request: None,
+            call: None,
+            call_end: None,
+            held_call: None,
+            call_media: None,
+            call_launcher: None,
+            call_count: 0,
+            call_share_sound: false,
+            recording_policy: teams_core::RecordingPolicy::default(),
+            allow_priority_messages: true,
+            account_sounds: None,
+            chat_settings,
+            markdown_mode,
+            actions_on_right_click,
+            demo_chat_desktop: HashMap::new(),
+            own_tenant: None,
+            call_share_motion: false,
+            call_share_standout: false,
+            call_report_enabled: true,
+            call_view: crate::call::ViewSettings::default(),
+            call_background: crate::call::BackgroundPick::None,
+            call_camera: calling::DeviceChoice::SystemDefault,
+            call_input: calling::DeviceChoice::SystemDefault,
+            call_output: calling::DeviceChoice::SystemDefault,
+            call_mic: calling::MicSettings::default(),
+            call_video_quality: calling::VideoQuality::default(),
+            call_effects: calling::CameraEffects::default(),
+            meet_now_pending: false,
+            prejoin: None,
+            prejoin_count: 0,
+            join_options: crate::call::JoinOptions::default(),
+            rsvp_send_response: true,
+            meeting_toasts: crate::call::MeetingToasts::default(),
+            demo_meetings: Vec::new(),
+            calendar_week: crate::call::week::CalendarWeek::with_span(
+                calendar_prefs.initial_span(),
+            ),
+            calendar_prefs,
+            regional_prefs,
+            calendar_mini_month: None,
+            calendar_expanded_groups: Vec::new(),
+            mailbox_time_zone: None,
+            calendar_scroll_to_now: 0,
+            call_backgrounds: if mode.demo {
+                crate::call::demo_library()
+            } else {
+                crate::call::BackgroundLibrary::new(crate::call::default_cache_directory())
+            },
+            transfer_picker: None,
+            transcript_panel: None,
+            rings: Rings::default(),
+            live_meetings: HashMap::new(),
+            live_refreshing: HashSet::new(),
+            translation: TranslationState::default(),
+            section_changes: crate::section_actions::SectionChanges::default(),
+        };
+        state.local_previews = load_local_previews(&state.store);
+        state.followed_presence = crate::presence_follow::load_followed(&state.store);
+        state.collapsed = state.load_collapsed();
+        state.call_share_sound = crate::call::load_share_sound(&state.store);
+        state.call_share_motion =
+            crate::call::load_flag(&state.store, crate::call::SHARE_MOTION_META_KEY);
+        state.call_share_standout =
+            crate::call::load_flag(&state.store, crate::call::SHARE_STANDOUT_META_KEY);
+        state.call_report_enabled = crate::call::load_report_enabled(&state.store);
+        state.call_view = crate::call::ViewSettings::load(&state.store);
+        state.call_background = crate::call::load_background(&state.store);
+        state.call_camera = crate::call::load_camera(&state.store);
+        state.call_input = crate::call::load_input(&state.store);
+        state.call_output = crate::call::load_output(&state.store);
+        crate::call::apply_sound_output(&state.call_output);
+        state.call_mic = crate::call::load_mic(&state.store);
+        state.call_video_quality = crate::call::load_video_quality(&state.store);
+        state.call_effects = crate::call::load_camera_effects(&state.store);
+        state.join_options = crate::call::load_join_options(&state.store);
+        state.call_backgrounds.customs = crate::call::load_custom_backgrounds(&state.store);
+        state.load_cached_translation_settings();
+        if !mode.demo {
+            state.directory.load_cached_presence(&state.store);
+            state.reload_directory();
+        }
+        state
+    }
+
+    fn load_collapsed(&self) -> HashSet<String> {
+        self.store
+            .meta(COLLAPSED_META_KEY)
+            .ok()
+            .flatten()
+            .map(|value| {
+                value
+                    .lines()
+                    .map(str::to_owned)
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_collapsed(&mut self, section_id: &str, cx: &mut Context<Self>) {
+        if data::is_pending_folder(section_id) {
+            return;
+        }
+        let now_collapsed = self.collapsed.insert(section_id.to_owned());
+        if !now_collapsed {
+            self.collapsed.remove(section_id);
+        }
+        self.save_collapsed();
+        self.sync_folder_expanded(section_id, !now_collapsed);
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn collapse_sections(&mut self, section_ids: &[String], cx: &mut Context<Self>) {
+        let newly_collapsed: Vec<String> = section_ids
+            .iter()
+            .filter(|id| !data::is_pending_folder(id) && !self.collapsed.contains(*id))
+            .cloned()
+            .collect();
+        if newly_collapsed.is_empty() {
+            return;
+        }
+        for id in &newly_collapsed {
+            self.collapsed.insert(id.clone());
+            self.sync_folder_expanded(id, false);
+        }
+        self.save_collapsed();
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn mark_all_chats_read(&mut self, cx: &mut Context<Self>) {
+        let unread: Vec<String> = self
+            .sidebar
+            .chats
+            .iter()
+            .filter(|chat| chat.unread)
+            .map(|chat| chat.id.clone())
+            .collect();
+        for conversation_id in unread {
+            self.mark_chat_read(&conversation_id, cx);
+        }
+    }
+
+    pub fn older_chats(&self) -> (bool, bool) {
+        self.engine.as_ref().map_or((false, false), |engine| {
+            (engine.has_older_chats(), engine.is_loading_older_chats())
+        })
+    }
+
+    pub fn request_older_chats(&self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if !engine.has_older_chats() || engine.is_loading_older_chats() {
+            return;
+        }
+        drop(crate::runtime::spawn(async move {
+            if let Err(error) = engine.load_older_chats().await {
+                crate::diagnostics::record(format!("sync: older chats not loaded: {error}"));
+            }
+        }));
+    }
+
+    pub fn toggle_list_expanded(&mut self, section_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_lists.remove(section_id) {
+            self.expanded_lists.insert(section_id.to_owned());
+        }
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    fn save_collapsed(&self) {
+        let mut ids: Vec<&str> = self.collapsed.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        let _ = self.store.set_meta(COLLAPSED_META_KEY, &ids.join("\n"));
+    }
+
+    fn sync_folder_expanded(&mut self, folder_id: &str, expanded: bool) {
+        let Some(folder) = self
+            .directory
+            .folders
+            .iter_mut()
+            .find(|folder| folder.id == folder_id && folder.expanded.is_some())
+        else {
+            return;
+        };
+        folder.expanded = Some(expanded);
+        let _ = self.store.set_folder_expanded(folder_id, expanded);
+        if let Some(engine) = self.engine.clone().filter(|_| !self.mode.read_only) {
+            let folder_id = folder_id.to_owned();
+            drop(crate::runtime::spawn(async move {
+                engine.set_folder_expanded(&folder_id, expanded).await
+            }));
+        }
+    }
+
+    fn adopt_folder_expanded(&mut self) {
+        let snapshot = self.collapsed.clone();
+        for folder in &self.directory.folders {
+            match folder.expanded {
+                Some(true) => {
+                    self.collapsed.remove(&folder.id);
+                }
+                Some(false) => {
+                    self.collapsed.insert(folder.id.clone());
+                }
+                None => {}
+            }
+        }
+        if self.collapsed != snapshot {
+            self.save_collapsed();
+        }
+    }
+
+    pub fn set_chat_section(
+        &mut self,
+        section: ChatSection,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+            return;
+        };
+        let previous = self.directory.section_settings;
+        let mut updated = previous;
+        updated.set(section, enabled);
+        self.apply_section_settings(updated, cx);
+        let Some(engine) = engine_or_demo else {
+            return;
+        };
+        self.run_chat_action(
+            "Chat list setting",
+            async move { engine.set_section_enabled(section, enabled).await },
+            move |state, cx| state.apply_section_settings(previous, cx),
+            |_, _| {},
+            cx,
+        );
+    }
+
+    pub fn set_skin_tone(&mut self, tone: u8, cx: &mut Context<Self>) {
+        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+            return;
+        };
+        let previous = teams_core::skin_tone(&self.store);
+        let _ = teams_core::store_account_skin_tone(&self.store, tone);
+        let Some(engine) = engine_or_demo else {
+            return;
+        };
+        self.run_chat_action(
+            "Skin tone",
+            async move { engine.set_skin_tone(tone).await },
+            move |state, _| {
+                let _ = teams_core::store_account_skin_tone(&state.store, previous);
+            },
+            |_, _| {},
+            cx,
+        );
+    }
+
+    fn apply_section_settings(&mut self, settings: ChatSectionSettings, cx: &mut Context<Self>) {
+        self.directory.section_settings = settings;
+        let _ = teams_core::store_section_settings(&self.store, &settings);
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    fn reload_directory_without_unread(&mut self) {
+        self.directory.me = data::me(&self.store);
+        self.own_email = self
+            .store
+            .meta("me_email")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.directory.folders = data::folders(&self.store, &self.favorite_ids);
+        self.directory.external = self
+            .store
+            .external_people()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        self.reapply_section_changes();
+        self.directory.section_settings = teams_core::stored_section_settings(&self.store);
+        self.adopt_folder_expanded();
+        self.directory.pinned_channels = data::pinned_channels(&self.store);
+        if self.directory.pinned_channels.is_empty() {
+            let known: HashSet<&str> = self
+                .sidebar
+                .teams
+                .iter()
+                .flat_map(|team| team.channels.iter().map(|channel| channel.id.as_str()))
+                .collect();
+            self.directory.pinned_channels = self
+                .favorite_ids
+                .iter()
+                .filter(|id| known.contains(id.as_str()))
+                .cloned()
+                .collect();
+        }
+        self.resolve_pending_avatars(&[]);
+        self.sync_presence();
+    }
+
+    pub fn reload_directory(&mut self) {
+        self.reload_directory_without_unread();
+        let unread = crate::sidebar_load::unread_of(self.engine.as_deref(), &self.sidebar.chats);
+        self.directory.unread_counts = unread.counts;
+        self.directory.unread_importance = unread.importance;
+    }
+
+    pub fn request_avatars(&mut self, user_ids: Vec<String>, cx: &mut Context<Self>) {
+        let wanted = self.directory.missing_avatars(user_ids);
+        if wanted.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut uncached = Vec::new();
+        for user_id in wanted {
+            match data::cached_avatar(&self.store, &user_id) {
+                Some(cached) => {
+                    self.directory.set_avatar(&user_id, cached);
+                    changed = true;
+                }
+                None => uncached.push(user_id),
+            }
+        }
+        if let Some(engine) = self.engine.clone().filter(|_| !uncached.is_empty()) {
+            self.directory.mark_avatars_pending(&uncached);
+            let done = data::fetch_avatars(&engine, uncached.clone());
+            self.on_done(done, cx, move |state, cx| {
+                state.resolve_pending_avatars(&uncached);
+                cx.emit(AppEvent::Directory);
+                cx.notify();
+            });
+            changed = true;
+        }
+        if changed {
+            cx.emit(AppEvent::Directory);
+            cx.notify();
+        }
+    }
+
+    pub fn request_images(&mut self, images: Vec<ImageRef>, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let wanted = self
+            .directory
+            .images_to_request(images.iter().map(|image| image.url.clone()));
+        let mut changed = false;
+        for image in images
+            .into_iter()
+            .filter(|image| wanted.contains(&image.url))
+        {
+            match engine.image_path(&image) {
+                Some(path) => {
+                    self.directory.set_image(&image.url, &path);
+                    changed = true;
+                }
+                None => {
+                    let done = data::fetch_image(&engine, image.clone());
+                    cx.spawn(async move |this, cx| {
+                        let failure = match done.await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(error)) => Some(error),
+                            Err(_) => Some("cancelled".to_owned()),
+                        };
+                        if let Some(failure) = failure {
+                            let host = image
+                                .url
+                                .split("://")
+                                .nth(1)
+                                .and_then(|rest| rest.split('/').next())
+                                .unwrap_or_default();
+                            log::warn!("image from {host} not loaded: {failure}");
+                            this.update(cx, |state, cx| {
+                                state.directory.mark_image_failed(&image.url);
+                                state.changed(cx);
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+        if changed {
+            cx.emit(AppEvent::Images(wanted));
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_message(
+        &mut self,
+        selection: Selection,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_jump = Some((selection.conversation_id().to_owned(), message_id));
+        if self.selection.as_ref() == Some(&selection) {
+            cx.emit(AppEvent::Jump);
+        } else {
+            self.select(selection, cx);
+        }
+    }
+
+    fn on_done(
+        &self,
+        done: data::Done,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let _ = done.await;
+            this.update(cx, |state, cx| then(state, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn resolve_pending_avatars(&mut self, requested: &[String]) {
+        for user_id in self.directory.pending_avatars() {
+            match data::cached_avatar(&self.store, &user_id) {
+                Some(cached) => self.directory.set_avatar(&user_id, cached),
+                None if requested.contains(&user_id) => self.directory.mark_avatar_failed(&user_id),
+                None => {}
+            }
+        }
+    }
+
+    fn sync_presence(&mut self) -> Vec<String> {
+        let Some(engine) = self.engine.clone() else {
+            return Vec::new();
+        };
+        self.directory
+            .requested_presence_ids()
+            .into_iter()
+            .filter(|user_id| {
+                let Some(kind) = data::presence_kind(&engine, user_id) else {
+                    return false;
+                };
+                let activity_changed = self
+                    .directory
+                    .set_activity(user_id, data::presence_activity(&engine, user_id));
+                let previous = self.directory.presence_of(user_id);
+                let changed = self.directory.set_presence(user_id, kind);
+                if changed {
+                    self.note_followed_change(user_id, previous, kind);
+                }
+                changed || activity_changed
+            })
+            .collect()
+    }
+
+    pub fn request_presence(&mut self, user_ids: Vec<String>, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let pushed = self.live == LiveState::Live;
+        let wanted = self.directory.stale_presence(user_ids, now, pushed);
+        if wanted.is_empty() {
+            return;
+        }
+        self.directory.mark_presence_pending(&wanted);
+        if let Some(engine) = self.engine.clone() {
+            self.directory.mark_presence_requested(&wanted, now);
+            drop(data::watch_presence(&engine, wanted.clone()));
+            let done = data::refresh_presence(&engine, wanted.clone());
+            self.on_done(done, cx, move |state, cx| {
+                let changed = state.sync_presence();
+                state.announce_followed_changes(cx);
+                state.directory.save_presence(&state.store, &changed);
+                state.directory.settle_presence(&wanted);
+                if !changed.is_empty() {
+                    cx.emit(AppEvent::Directory);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub fn move_chat(
+        &mut self,
+        conversation_id: &str,
+        folder_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.place_chat(conversation_id, folder_id, None, cx);
+    }
+
+    pub fn drop_chat_on(
+        &mut self,
+        conversation_id: &str,
+        target_conversation_id: &str,
+        folder_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if conversation_id == target_conversation_id {
+            return;
+        }
+        let Some(slot) = self.directory.slot_of(folder_id, target_conversation_id) else {
+            return;
+        };
+        self.place_chat(conversation_id, Some(folder_id), Some(slot), cx);
+    }
+
+    pub fn place_chat(
+        &mut self,
+        conversation_id: &str,
+        folder_id: Option<&str>,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode.read_only {
+            return;
+        }
+        let previous_folder = self
+            .directory
+            .folder_of(conversation_id)
+            .map(|folder| folder.id.clone());
+        self.directory.place(conversation_id, folder_id, index);
+        if let Some(engine) = self.engine.clone() {
+            let previous = previous_folder.clone();
+            let done = match (folder_id, previous.as_deref()) {
+                (Some(folder_id), _) => Some(data::move_to_folder(
+                    &engine,
+                    conversation_id,
+                    folder_id,
+                    index,
+                )),
+                (None, Some(previous)) => {
+                    Some(data::remove_from_folder(&engine, conversation_id, previous))
+                }
+                (None, None) => None,
+            };
+            if let Some(done) = done {
+                self.on_done(done, cx, |state, cx| {
+                    state.reload_directory();
+                    cx.emit(AppEvent::Sidebar);
+                    cx.notify();
+                });
+            }
+        }
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn mark_chat_read(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        if self.keeps_unread(conversation_id) {
+            self.keep_unread = None;
+        }
+        if self.mode.demo {
+            if let Some(chat) = self
+                .sidebar
+                .chats
+                .iter()
+                .find(|chat| chat.id == conversation_id)
+            {
+                let mut read = chat.clone();
+                read.unread = false;
+                let _ = self.store.upsert_chats(&[read]);
+                self.reload_sidebar(cx);
+            }
+            return;
+        }
+        if self.mode.read_only {
+            return;
+        }
+        if let Some(engine) = self.engine.clone() {
+            let _ = self
+                .store
+                .mark_chat_read(conversation_id, chrono::Utc::now());
+            self.reload_sidebar(cx);
+            let conversation_id = conversation_id.to_owned();
+            drop(crate::runtime::spawn(async move {
+                engine.mark_read(&conversation_id).await
+            }));
+        }
+    }
+
+    pub fn mark_channel_read(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        if self.mode.read_only {
+            return;
+        }
+        let _ = self.store.mark_channel_read(channel_id);
+        self.reload_sidebar(cx);
+        if self.mode.demo {
+            return;
+        }
+        if let Some(engine) = self.engine.clone() {
+            let channel_id = channel_id.to_owned();
+            drop(crate::runtime::spawn(async move {
+                engine.mark_read(&channel_id).await
+            }));
+        }
+    }
+
+    pub fn mark_all_channels_read(&mut self, cx: &mut Context<Self>) {
+        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+            return;
+        };
+        let previous_unread: Vec<store::ChannelReadState> = self
+            .sidebar
+            .teams
+            .iter()
+            .flat_map(|team| team.channels.iter())
+            .map(|channel| store::ChannelReadState {
+                channel_id: channel.id.clone(),
+                unread: channel.unread,
+                last_message_at: None,
+                read_until: None,
+            })
+            .collect();
+        let previous_mentions: Vec<(String, store::ChannelMentions)> = self
+            .sidebar
+            .teams
+            .iter()
+            .flat_map(|team| team.mentions.iter())
+            .map(|(channel_id, mentions)| (channel_id.clone(), *mentions))
+            .collect();
+        let _ = self.store.mark_all_channels_read();
+        self.reload_sidebar(cx);
+        let Some(engine) = engine_or_demo else {
+            return;
+        };
+        self.run_chat_action(
+            "Mark all as read",
+            async move { engine.mark_all_channels_read().await },
+            move |state, cx| {
+                let _ = state.store.apply_channel_read_states(&previous_unread);
+                let _ = state.store.replace_channel_mentions(&previous_mentions);
+                state.reload_sidebar(cx);
+            },
+            |_, _| {},
+            cx,
+        );
+    }
+
+    pub fn open_quick_view(&mut self, view: QuickView, cx: &mut Context<Self>) {
+        self.cancel_prejoin(cx);
+        self.new_chat = false;
+        self.quick_view = Some(view);
+        if view == QuickView::Saved {
+            self.refresh_saved(cx);
+        }
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn close_quick_view(&mut self, cx: &mut Context<Self>) {
+        if self.quick_view.take().is_some() {
+            cx.emit(AppEvent::Sidebar);
+            cx.notify();
+        }
+    }
+
+    pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+        self.quick_view = None;
+        self.new_chat = true;
+        cx.emit(AppEvent::Selection);
+        cx.notify();
+    }
+
+    pub fn close_new_chat(&mut self, cx: &mut Context<Self>) {
+        if !self.new_chat {
+            return;
+        }
+        self.new_chat = false;
+        cx.emit(AppEvent::Selection);
+        cx.notify();
+    }
+
+    pub fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        self.cancel_prejoin(cx);
+        self.call_end = None;
+        let was_drafting = std::mem::take(&mut self.new_chat);
+        let left_quick_view = self.quick_view.take().is_some();
+        let left_manage_team = self.manage_team.take().is_some();
+        if !was_drafting && self.selection.as_ref() == Some(&selection) {
+            if left_quick_view || left_manage_team {
+                cx.emit(AppEvent::Sidebar);
+                cx.notify();
+            }
+            return;
+        }
+        let conversation_id = selection.conversation_id().to_owned();
+        self.selection = Some(selection);
+        self.keep_unread = None;
+        self.forward_selection = None;
+        cx.emit(AppEvent::Selection);
+        cx.notify();
+        self.refresh_live_meeting(&conversation_id, cx);
+        self.refresh_language_stamps(&conversation_id, cx);
+        self.refresh_partner_absence(&conversation_id, cx);
+    }
+
+    fn apply_typing(&mut self, event: TypingEvent, cx: &mut Context<Self>) {
+        let is_me = self
+            .directory
+            .me
+            .as_ref()
+            .is_some_and(|me| me.user_id == event.user_id);
+        if is_me {
+            return;
+        }
+        if event.active {
+            let display_name = match event.display_name.trim() {
+                "" => crate::people::resolve_names(self, std::slice::from_ref(&event.user_id))
+                    .remove(&event.user_id)
+                    .unwrap_or_default(),
+                _ => event.display_name.clone(),
+            };
+            self.typing.start(
+                &event.conversation_id,
+                &event.user_id,
+                &display_name,
+                Instant::now(),
+                event.received_at,
+            );
+            self.request_avatars(vec![event.user_id.clone()], cx);
+            self.schedule_typing_expiry(cx);
+        } else {
+            self.typing.clear(&event.conversation_id, &event.user_id);
+        }
+        cx.emit(AppEvent::Typing);
+        cx.notify();
+    }
+
+    fn clear_typists_who_sent(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+        if !self.typing.is_active(conversation_id) {
+            return;
+        }
+        let Ok(recent) = self
+            .store
+            .messages(conversation_id, None, RECENT_MESSAGES_FOR_TYPING)
+        else {
+            return;
+        };
+        let mut changed = false;
+        for message in recent {
+            if let Some(sender_id) = message.sender_id.as_deref() {
+                changed |= self
+                    .typing
+                    .message_from(conversation_id, sender_id, message.created_at);
+            }
+        }
+        if changed {
+            cx.emit(AppEvent::Typing);
+            cx.notify();
+        }
+    }
+
+    fn schedule_typing_expiry(&mut self, cx: &mut Context<Self>) {
+        if self.typing_timer_running {
+            return;
+        }
+        self.typing_timer_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |state, _| {
+                    let next = state.typing.next_expiry();
+                    state.typing_timer_running = next.is_some();
+                    next
+                });
+                let Ok(Some(next)) = next else { return };
+                cx.background_executor()
+                    .timer(next.saturating_duration_since(Instant::now()))
+                    .await;
+                let alive = this.update(cx, |state, cx| {
+                    if state.typing.expire(Instant::now()) {
+                        cx.emit(AppEvent::Typing);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn reload_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_load.local_change();
+        if let Ok(sidebar) = self.store.sidebar() {
+            self.sidebar = sidebar;
+            self.apply_bot_titles();
+        }
+        self.calls_list.invalidate();
+        if !self.mode.demo {
+            self.reload_directory();
+            self.load_own_time_zone(cx);
+        }
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub(crate) fn adopt_loaded_sidebar(
+        &mut self,
+        loaded: crate::sidebar_load::LoadedSidebar,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar = loaded.sidebar;
+        self.apply_bot_titles();
+        self.calls_list.invalidate();
+        if !self.mode.demo {
+            self.reload_directory_without_unread();
+            self.directory.unread_counts = loaded.unread.counts;
+            self.directory.unread_importance = loaded.unread.importance;
+            self.load_own_time_zone(cx);
+        }
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    pub fn apply(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        match event {
+            BackendEvent::Connection(connection) => {
+                if connection == self.connection {
+                    return;
+                }
+                app_base::diagnostics::record(format!("connection: {connection:?}"));
+                self.connection = connection;
+                // Kept until the org list can name the org.
+                if self.connection == ConnectionState::Online
+                    && let Some(tenant_id) = self.refused_org.clone()
+                    && self.announce_refused_org(&tenant_id, cx)
+                {
+                    self.refused_org = None;
+                }
+                self.refresh_connection_banner(cx);
+                cx.emit(AppEvent::Status);
+            }
+            BackendEvent::BrowserSignIn(sign_in) => {
+                crate::browser_sign_in::set(sign_in.clone());
+                if sign_in != self.browser_sign_in {
+                    app_base::diagnostics::record(format!("browser_sign_in: {sign_in:?}"));
+                }
+                self.browser_sign_in = sign_in;
+                self.refresh_connection_banner(cx);
+                cx.emit(AppEvent::Status);
+                cx.notify();
+            }
+            BackendEvent::LiveRetry(retry) => self.live_retry = Some(retry),
+            BackendEvent::Calls(launcher) => {
+                launcher.set_default_camera(self.call_camera.clone());
+                launcher.set_default_mic(self.call_mic);
+                self.call_launcher = Some(launcher);
+                self.load_own_time_zone(cx);
+            }
+            BackendEvent::Calendar(events) => {
+                self.apply_calendar(events, cx);
+                self.refresh_visible_calendar(cx);
+            }
+            BackendEvent::CalendarNudge(nudge) => self.calendar_nudge = Some(nudge),
+            BackendEvent::Ring(event) => self.on_engine_event(event, cx),
+            BackendEvent::ThreadChanged(conversation_id) => {
+                self.on_thread_changed(&conversation_id, cx)
+            }
+            BackendEvent::Engine(engine) => {
+                crate::agent_api::engine_ready(engine.clone(), cx);
+                self.engine = Some(engine);
+                self.run_pending_calendar_load(cx);
+                self.load_work_hours(cx);
+                self.resend_outbox(cx);
+                self.refresh_scheduled(cx);
+                self.refresh_translation_settings(cx);
+                self.refresh_recording_policy(cx);
+                self.refresh_messaging_policy(cx);
+                self.refresh_sound_settings(cx);
+                self.refresh_chat_settings(cx);
+                let waiting = self.directory.waiting_presence_ids();
+                self.request_presence(waiting, cx);
+                self.watch_followed_presence(cx);
+                self.refresh_own_status(cx);
+                cx.emit(AppEvent::Status);
+            }
+            BackendEvent::Core(CoreEvent::SidebarChanged) => self.reload_sidebar_after_sync(cx),
+            BackendEvent::Core(CoreEvent::ActivityChanged) => cx.emit(AppEvent::Activity),
+            BackendEvent::Core(
+                CoreEvent::MessagesChanged { conversation_id }
+                | CoreEvent::ReceiptsChanged { conversation_id },
+            ) => {
+                self.clear_typists_who_sent(&conversation_id, cx);
+                self.refresh_language_stamps(&conversation_id, cx);
+                cx.emit(AppEvent::Messages(conversation_id));
+            }
+            BackendEvent::Core(CoreEvent::MessagesStoredLate {
+                conversation_id,
+                message_ids,
+            }) => self.late_arrivals.insert(&conversation_id, message_ids),
+            BackendEvent::Core(CoreEvent::PinsChanged { conversation_id }) => {
+                self.refresh_pins(&conversation_id, cx);
+            }
+            BackendEvent::Core(CoreEvent::ImagesChanged { keys }) => {
+                if let Some(engine) = &self.engine {
+                    for key in &keys {
+                        let image = ImageRef {
+                            id: String::new(),
+                            url: key.clone(),
+                            width: None,
+                            height: None,
+                            alt: None,
+                        };
+                        if let Some(path) = engine.image_path(&image) {
+                            self.directory.set_image(key, &path);
+                        }
+                    }
+                }
+                cx.emit(AppEvent::Images(keys));
+            }
+            BackendEvent::Core(CoreEvent::PresenceChanged) => {
+                let changed = self.sync_presence();
+                self.announce_followed_changes(cx);
+                self.directory.save_presence(&self.store, &changed);
+                cx.emit(AppEvent::Directory);
+                cx.notify();
+            }
+            BackendEvent::Core(CoreEvent::PresenceStatusChanged(status)) => {
+                self.apply_own_status(status, cx);
+                self.reload_directory();
+            }
+            BackendEvent::Core(_) => {
+                if !self.mode.demo {
+                    self.reload_directory();
+                }
+                cx.emit(AppEvent::Directory);
+            }
+            BackendEvent::Typing(event) => self.apply_typing(event, cx),
+            BackendEvent::Live(live) => {
+                if self.live == live {
+                    return;
+                }
+                self.live = live;
+                self.refresh_connection_banner(cx);
+                cx.emit(AppEvent::Status);
+            }
+            BackendEvent::Orgs(list) => {
+                if !self.take_org_list(list) {
+                    return;
+                }
+                cx.emit(AppEvent::Status);
+            }
+            BackendEvent::GuestOrgRefused(tenant_id) => {
+                self.leave_refused_guest_org(&tenant_id, cx)
+            }
+            BackendEvent::OrgMessage(message) => {
+                self.org_unread
+                    .entry(message.org.id.clone())
+                    .or_default()
+                    .insert(message.conversation_id.clone());
+                cx.emit(AppEvent::OrgMessage(message));
+                cx.notify();
+            }
+            BackendEvent::Favorites(ids) => {
+                if self.favorite_ids == ids {
+                    return;
+                }
+                self.favorite_ids = ids;
+                if !self.mode.demo {
+                    self.reload_directory();
+                }
+                cx.emit(AppEvent::Sidebar);
+            }
+            BackendEvent::Synced(time) => {
+                let first = self.last_sync.is_none();
+                self.last_sync = Some(time);
+                if !first {
+                    return;
+                }
+                self.refresh_saved(cx);
+                cx.emit(AppEvent::Status);
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chatsvc::TypingEvent;
+    use chrono::{Duration, Utc};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::{
+        ChannelRecord, ChatRecord, MemberRecord, MessageRecord, SidebarTeam, Store, TeamRecord,
+    };
+    use teams_core::CoreEvent;
+
+    use super::{AppState, Mode, Selection, chat_title, selection_for, selection_title};
+    use crate::backend::BackendEvent;
+    use crate::data::Person;
+    use store::Sidebar;
+
+    fn chat(id: &str, title: &str, unread: bool) -> ChatRecord {
+        ChatRecord {
+            id: id.into(),
+            kind: "group".into(),
+            title: title.into(),
+            member_summary: "Member".into(),
+            last_message_at: None,
+            last_read_at: None,
+            unread,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn selection_kind_follows_sidebar() {
+        assert_eq!(
+            selection_for(&sidebar(), "c1"),
+            Some(Selection::Chat("c1".into()))
+        );
+        assert_eq!(
+            selection_for(&sidebar(), "ch"),
+            Some(Selection::Channel("ch".into()))
+        );
+        assert_eq!(selection_for(&sidebar(), "x"), None);
+    }
+
+    fn sidebar() -> Sidebar {
+        Sidebar {
+            chats: vec![chat("c1", "First", true), chat("c2", "", false)],
+            teams: vec![SidebarTeam {
+                rights: Default::default(),
+                team: TeamRecord {
+                    id: "t".into(),
+                    name: "Team".into(),
+                },
+                channels: vec![ChannelRecord {
+                    id: "ch".into(),
+                    team_id: "t".into(),
+                    name: "General".into(),
+                    membership_type: None,
+                    last_message_at: None,
+                    unread: false,
+                }],
+                hidden: false,
+                hidden_channel_ids: Vec::new(),
+                notifications: Default::default(),
+                mentions: Default::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn empty_chat_title_falls_back_to_members() {
+        assert_eq!(chat_title(&sidebar().chats[1]), "Member");
+    }
+
+    #[test]
+    fn selection_titles() {
+        assert_eq!(
+            selection_title(&sidebar(), &Selection::Channel("ch".into())),
+            "Team / General"
+        );
+        assert_eq!(
+            selection_title(&sidebar(), &Selection::Chat("c1".into())),
+            "First"
+        );
+    }
+
+    fn typing_event(user_id: &str, active: bool) -> BackendEvent {
+        BackendEvent::Typing(TypingEvent {
+            conversation_id: "c1".into(),
+            user_id: user_id.into(),
+            display_name: format!("Name {user_id}"),
+            active,
+            received_at: Utc::now(),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn toggle_collapsed_ignores_pending_sections(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.toggle_collapsed("pending-section:1", cx);
+                assert!(state.collapsed.is_empty());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn typing_events_track_other_users_and_ignore_me(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(store.clone(), Mode::default());
+                state.directory.me = Some(Person {
+                    user_id: "me".into(),
+                    display_name: "Me".into(),
+                });
+                state
+            })
+        });
+        let names = |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).typing.names("c1"));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(typing_event("me", true), cx);
+                state.apply(typing_event("ada", true), cx);
+            })
+        });
+        assert_eq!(names(cx), vec!["Name ada".to_owned()]);
+
+        let message = MessageRecord {
+            conversation_id: "c1".into(),
+            message_id: "m1".into(),
+            sender_id: Some("ada".into()),
+            created_at: Utc::now() + Duration::seconds(1),
+            ..Default::default()
+        };
+        store.upsert_messages(&[message]).unwrap();
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Core(CoreEvent::MessagesChanged {
+                        conversation_id: "c1".into(),
+                    }),
+                    cx,
+                )
+            })
+        });
+        assert!(names(cx).is_empty());
+
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(typing_event("ada", true), cx);
+                state.apply(typing_event("ada", false), cx);
+            })
+        });
+        assert!(names(cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn typing_without_a_display_name_uses_the_chat_member_name(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(store.clone(), Mode::default());
+                let mut member_chat = chat("c1", "First", false);
+                member_chat.members = vec![MemberRecord {
+                    user_id: Some("ada".into()),
+                    display_name: "Ada Lovelace".into(),
+                }];
+                state.sidebar.chats = vec![member_chat];
+                state
+            })
+        });
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Typing(TypingEvent {
+                        conversation_id: "c1".into(),
+                        user_id: "ada".into(),
+                        display_name: String::new(),
+                        active: true,
+                        received_at: Utc::now(),
+                    }),
+                    cx,
+                )
+            })
+        });
+        assert_eq!(
+            cx.update(|cx| app.read(cx).typing.names("c1")),
+            vec!["Ada Lovelace".to_owned()]
+        );
+    }
+}

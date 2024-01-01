@@ -1,0 +1,1278 @@
+mod audio_switch;
+mod bots;
+mod commands;
+mod escalation;
+mod media_ticks;
+mod peer_sdp;
+mod setup;
+mod signaling_loop;
+mod stats;
+mod teardown;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use self::{audio_switch::*, bots::*, escalation::*, peer_sdp::*, stats::*, teardown::*};
+
+use chatsvc::TrouterCallback;
+use futures_util::StreamExt;
+use libwebrtc::audio_stream::native::NativeAudioStream;
+use libwebrtc::data_channel::{DataChannel, DataChannelInit};
+use libwebrtc::prelude::*;
+use libwebrtc::rtp_transceiver::{RtpTransceiver, RtpTransceiverDirection, RtpTransceiverInit};
+use libwebrtc::session_description::{SdpType, SessionDescription};
+use libwebrtc::stats::RtcStats;
+use session::Session;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, interval, sleep_until, timeout};
+
+use crate::active_speakers;
+use crate::audio::{SAMPLE_RATE, rms, tone_ratio, write_wav};
+use crate::audio_io::{AudioMode, AudioSetup};
+use crate::background::{BackgroundChoice, BackgroundPicture};
+use crate::breakout::{self, RoomWatcher};
+use crate::callee_gate::{CalleeGate, EchoWatch, roster_has_callee};
+use crate::camera::{CameraDevice, list_cameras};
+use crate::candidates::{SdpKind, is_udp_relay, negotiated_setup, with_candidates};
+use crate::captions::{
+    BotAction, CAPTIONS_DATA_ID, CaptionEntry, CaptionFlow, CaptionState, CaptionStep,
+    parse_caption_message,
+};
+use crate::control::{CallCommand, CallControl, CallUpdate, Progress};
+use crate::data_channel::Depacketizer;
+use crate::device_watch::{self, Debounce};
+use crate::devices::{self, AppliedDevice, AudioDevice, DeviceChoice, Flow, Reselect};
+use crate::diagnostics::{CallDiagnostics, StatsSample};
+use crate::end::EndKind;
+use crate::engine::{CallEngine, EngineConfig, Inner};
+use crate::error::{Error, Result};
+use crate::health::{
+    CallHealth, HealthCounters, HealthSampler, QualityTracker, TransportDetails, health_from_stats,
+};
+use crate::hold::{
+    HoldState, INACTIVE, MediaLine, accepted_modalities, direction_of, is_hold, keep_media_running,
+    offer_modalities, offer_sends_video, rewrite_directions, stop_sending_on,
+};
+use crate::meeting_options::{self, OptionWrite};
+use crate::mic_processing::MicSettings;
+use crate::mute::{MuteCommand, MuteEffect, sync_server_mute};
+use crate::notices::{
+    ADMIT_ALL_FAILED_NOTICE, ADMIT_FAILED_NOTICE, ATTENDEE_SETTINGS_FAILED_NOTICE,
+    BACKGROUND_IMAGE_FAILED_NOTICE, CALL_TRANSFERRED_NOTICE, CAMERA_RESTART_NOTICE,
+    CAMERA_SETTING_FAILED_NOTICE, CAMERA_START_NOTICE, CAPTION_LANGUAGE_FAILED_NOTICE,
+    CAPTIONS_JOIN_FAILED_NOTICE, CAPTIONS_START_FAILED_NOTICE, CHANGE_ROLE_FAILED_NOTICE,
+    CHANGE_RUNNING_NOTICE, CONFIRM_RECORDING_FAILED_NOTICE, CONSENT_FIRST_NOTICE,
+    DENY_FAILED_NOTICE, ECHO_TEST_FAILED_NOTICE, HOLD_CHANGE_FAILED_NOTICE, HOLD_FAILED_NOTICE,
+    INVITE_PERSON_FAILED_NOTICE, LOWER_ALL_HANDS_FAILED_NOTICE, LOWER_HAND_FAILED_NOTICE,
+    LOWER_THAT_HAND_FAILED_NOTICE, MEETING_LOCK_FAILED_NOTICE, MIC_SETTING_FAILED_NOTICE,
+    MUTE_ALL_FAILED_NOTICE, MUTE_PARTICIPANT_FAILED_NOTICE, NOT_CONNECTED_FOR_VIDEO,
+    ON_HOLD_NOTICE, RAISE_HAND_FAILED_NOTICE, REACTION_FAILED_NOTICE, RECORDING_JOIN_FAILED_NOTICE,
+    RECORDING_NOT_STARTED_NOTICE, RECORDING_START_FAILED_NOTICE, RECORDING_STOP_FAILED_NOTICE,
+    REMOVE_PARTICIPANT_FAILED_NOTICE, RESUME_FAILED_NOTICE, SHARE_QUEUED_NOTICE,
+    SHARE_REFUSED_NOTICE, SHARING_START_NOTICE, SPOTLIGHT_FAILED_NOTICE,
+    STOP_SPOTLIGHT_FAILED_NOTICE, TRANSFER_CALL_FAILED_NOTICE, TRANSFER_FAILED_NOTICE,
+    TRANSFER_NOT_ALLOWED_NOTICE, TRANSFERRING_NOTICE, VIDEO_FAILED_NOTICE,
+    WHITEBOARD_OPEN_FAILED_NOTICE, WHITEBOARDS_MEETINGS_ONLY_NOTICE, notice_with_detail,
+};
+use crate::organizer::{MeetingCapability, Modality, StateStep, Target, modality_steps};
+use crate::outcome::{embedded_end, failed_participant_count, outcome_summary};
+use crate::push::CallNotification;
+use crate::recording::{Consent, RecordingPlan, RecordingStatus};
+use crate::relay::{DEFAULT_RELAY_HOST, RelayGrant};
+use crate::renegotiation::{MediaAction, MediaNegotiator, MediaPath, RejectedOffer};
+use crate::roster::{Roster, direct_roster};
+use crate::screen::{
+    ShareKind, SharePicker, ShareSource, current_share_picker, list_share_sources,
+    share_sources_for_menu, share_thumbnail,
+};
+use crate::sdp::{
+    LineRole, OfferPlan, RemoteOffer, SignaledOffer, from_teams_offer, stream_lines,
+    to_browser_answer, to_teams_answer, to_teams_offer,
+};
+use crate::send_control::{BitrateGovernor, RequestFilter, parse_request};
+use crate::signaling::{
+    Answer, Attached, Callee, Conversation, Invitation, InviteTarget, LeaveReason, MeetingTarget,
+    NegotiationFailure, Participant, Signaling, TenantRouting, chat_thread_id,
+    ensure_echo_bot_thread, escalation_answer_body, one_to_one_thread, renegotiation_body,
+};
+use crate::software_audio::{SoftwareAudio, SoftwareAudioPlan};
+use crate::state::{CallSignal, CallState};
+use crate::timeline::{Timeline, TimelineEntry};
+use crate::transfer::{Replacement, TransferEvent, TransferTarget};
+use crate::trouter_events::{
+    CallEnd, CallEvent, CallbackLinks, ProgressStatus, callback_tag, classify, decode_body,
+    nested_links, object_keys,
+};
+use crate::video_frame::{VideoKey, VideoPicture};
+use crate::video_layout::{
+    CAMERA_MID, MediaDescription, ONE_TO_ONE_SHARE_MID, SCREEN_STREAM, SHARE_MID,
+    SendCapabilityReporter, SlotTable, VideoLines, VideoRouter, add_one_to_one_lines,
+    add_share_line, add_video_lines, offer_plan, one_to_one_plan,
+};
+use crate::video_receive::{
+    ReceiveChange, SourceRequester, VideoCounters, VideoReceive, spawn_video_pump,
+};
+use crate::video_send::{LocalVideo, SendSource, VideoMode};
+use crate::whiteboard;
+
+const END_CALLBACK_WAIT: Duration = Duration::from_secs(4);
+const STATS_PERIOD: Duration = Duration::from_millis(200);
+const TICKS_PER_SECOND: u32 = 5;
+const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+const OUTGOING_TIMEOUT: Duration = Duration::from_secs(90);
+const BROKER_IDLE_WAIT: Duration = Duration::from_millis(500);
+const BROKER_RETRY_WAIT: Duration = Duration::from_secs(3);
+const CAMERA_EFFECTS_FAILED_NOTICE: &str =
+    "Background effects could not start, your camera is sent without them";
+const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+const DIRECT_OUTGOING_TIMEOUT: Duration = Duration::from_secs(185);
+const FAR_FUTURE: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 2700;
+const MIN_KEEP_ALIVE_SECONDS: u64 = 60;
+const KEEP_ALIVE_FRACTION: f64 = 0.9;
+const MIC_STREAM: &str = "microphone";
+const DATA_CHANNEL_LABEL: &str = "main-channel";
+pub const DATA_CHANNEL_ENV: &str = "CALLING_DATA_CHANNEL";
+const CAPTION_START_LIMIT: Duration = Duration::from_secs(40);
+const SEND_CAPABILITIES_LABEL: &str = "POST applyChannelParameters";
+const BLUR_TIMING_EVERY_TICKS: u32 = TICKS_PER_SECOND * 2;
+const HEALTH_EVERY_TICKS: u32 = TICKS_PER_SECOND * 2;
+const BOT_PREFIX: &str = "28:";
+const RECORDING_START_LIMIT: Duration = Duration::from_secs(40);
+const SAME_PEER_ANSWER_LIMIT: Duration = Duration::from_secs(40);
+/// Teams sometimes answers a few seconds after the soft limit; keep the local offer until this grace ends.
+const SAME_PEER_LATE_GRACE: Duration = Duration::from_secs(15);
+const GATHERING_LIMIT: Duration = Duration::from_secs(5);
+const RELAY_SETTLE: Duration = Duration::from_millis(200);
+const GATHERING_POLL: Duration = Duration::from_millis(50);
+const NEXT_PEER_LIMIT: Duration = Duration::from_secs(40);
+const GLARE_RESEND_LIMIT: Duration = Duration::from_secs(3);
+const GLARE_CODE: i64 = 491;
+const RETARGET_WAIT: Duration = Duration::from_secs(20);
+const CAMERA_STREAM: &str = "camera";
+
+#[derive(Debug, Clone)]
+pub struct CallOptions {
+    pub hold_after_connected: Option<Duration>,
+    pub hard_limit: Option<Duration>,
+    pub reconnect_window: Duration,
+    pub audio: AudioMode,
+    pub video: VideoMode,
+    pub camera: DeviceChoice,
+    pub tone_hz: f32,
+    pub input: DeviceChoice,
+    pub output: DeviceChoice,
+    pub relay_host: String,
+    pub routing: TenantRouting,
+    pub record_remote: bool,
+    pub wav_path: Option<PathBuf>,
+    pub sdp_dump_dir: Option<PathBuf>,
+    pub trace: bool,
+    pub data_channel: bool,
+    pub concurrent: bool,
+    pub start_camera: bool,
+    pub mic: MicSettings,
+}
+
+impl Default for CallOptions {
+    fn default() -> Self {
+        CallOptions {
+            hold_after_connected: None,
+            hard_limit: None,
+            reconnect_window: RECONNECT_WINDOW,
+            audio: AudioMode::from_env(),
+            video: VideoMode::from_env(),
+            camera: DeviceChoice::SystemDefault,
+            tone_hz: 440.0,
+            input: DeviceChoice::SystemDefault,
+            output: DeviceChoice::SystemDefault,
+            relay_host: DEFAULT_RELAY_HOST.to_owned(),
+            routing: TenantRouting::default(),
+            record_remote: false,
+            wav_path: None,
+            sdp_dump_dir: None,
+            trace: std::env::var_os(crate::engine::TRACE_ENV).is_some(),
+            data_channel: data_channel_from_env(),
+            concurrent: false,
+            start_camera: false,
+            mic: MicSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AudioSecond {
+    pub second: u32,
+    pub packets: u64,
+    pub bytes: u64,
+    pub audio_level: f64,
+    pub decoded_rms: f32,
+    pub tone_ratio: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoReport {
+    pub inbound_packets: u64,
+    pub inbound_frames_decoded: u64,
+    pub inbound_width: u32,
+    pub inbound_height: u32,
+    pub frames_received: u64,
+    pub frames_published: u64,
+    pub outbound_packets: u64,
+    pub outbound_frames_encoded: u64,
+    pub outbound_width: u32,
+    pub outbound_height: u32,
+    pub remote_reports: u64,
+    pub remote_round_trip_ms: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallReport {
+    pub timeline: Vec<TimelineEntry>,
+    pub ice_connected_ms: Option<u128>,
+    pub peer_connected_ms: Option<u128>,
+    pub selected_pair: Option<String>,
+    pub tls_version: String,
+    pub dtls_cipher: String,
+    pub srtp_cipher: String,
+    pub inbound_packets: u64,
+    pub inbound_bytes: u64,
+    pub outbound_packets: u64,
+    pub video: VideoReport,
+    pub own_streams: Vec<String>,
+    pub seconds_with_inbound_audio: u32,
+    pub seconds: Vec<AudioSecond>,
+    pub end: Option<CallEnd>,
+    pub left_cleanly: bool,
+    pub recorded_samples: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum CallSpec {
+    Echo,
+    People {
+        callees: Vec<Callee>,
+        thread_id: String,
+    },
+    Meeting(MeetingTarget),
+}
+
+impl CallSpec {
+    fn target(&self) -> InviteTarget {
+        match self {
+            CallSpec::Echo => InviteTarget::Echo,
+            CallSpec::People { callees, thread_id } => InviteTarget::People {
+                callees: callees.clone(),
+                thread_id: thread_id.clone(),
+            },
+            CallSpec::Meeting(meeting) => InviteTarget::Meeting(meeting.clone()),
+        }
+    }
+
+    fn is_meeting(&self) -> bool {
+        matches!(self, CallSpec::Meeting(_))
+    }
+
+    fn is_people(&self) -> bool {
+        matches!(self, CallSpec::People { .. })
+    }
+
+    fn callee_count(&self) -> usize {
+        match self {
+            CallSpec::People { callees, .. } => callees.len(),
+            CallSpec::Echo => 1,
+            CallSpec::Meeting(_) => 0,
+        }
+    }
+}
+
+pub(crate) struct IncomingCall {
+    pub accept: AcceptMode,
+    pub notification: CallNotification,
+    pub attached: Attached,
+    pub links: CallbackLinks,
+    pub participant: Participant,
+    pub callbacks: mpsc::UnboundedReceiver<TrouterCallback>,
+}
+
+pub(crate) enum Plan {
+    Outgoing(CallSpec),
+    Incoming(Box<IncomingCall>),
+}
+
+fn data_channel_from_env() -> bool {
+    !matches!(
+        std::env::var(DATA_CHANNEL_ENV).ok().as_deref(),
+        Some("0" | "off")
+    )
+}
+
+pub fn keep_alive_period(seconds: Option<u64>) -> Duration {
+    let seconds = seconds
+        .unwrap_or(DEFAULT_KEEP_ALIVE_SECONDS)
+        .max(MIN_KEEP_ALIVE_SECONDS);
+    Duration::from_secs_f64(seconds as f64 * KEEP_ALIVE_FRACTION)
+}
+
+fn random_u32() -> u32 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Conference,
+    OneToOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptMode {
+    Audio,
+    Video,
+}
+
+fn remember_call_leg(live: &mut Live, url: Option<&str>) {
+    let Some(url) = url.filter(|url| !url.is_empty()) else {
+        return;
+    };
+    if !live.call_legs.iter().any(|known| known == url) {
+        live.call_legs.push(url.to_owned());
+    }
+}
+
+fn advance(state: &mut CallState, signal: CallSignal, control: &CallControl) -> bool {
+    let next = state.next(signal, std::time::Instant::now());
+    if next == *state {
+        return false;
+    }
+    *state = next.clone();
+    control.send(CallUpdate::State(next));
+    true
+}
+
+/// Places the Echo test call on its own non-ringable Trouter instance; the app uses a shared engine instead.
+pub async fn run_test_call(
+    session: &Session,
+    poll_session: &Session,
+    options: CallOptions,
+    control: CallControl,
+) -> Result<CallReport> {
+    let config = EngineConfig {
+        ringable: false,
+        routing: options.routing.clone(),
+        relay_host: options.relay_host.clone(),
+        trace: options.trace,
+        dump_dir: None,
+        instance: chatsvc::InstanceNames {
+            global: "__testCallTrouter".into(),
+            binding: "__testCallRealtime".into(),
+            endpoint_storage_key: "__testCallEpid".into(),
+        },
+    };
+    let (engine, _events) =
+        CallEngine::start(session.clone(), poll_session.clone(), config).await?;
+    let report = engine
+        .run(Plan::Outgoing(CallSpec::Echo), options, control)
+        .await;
+    engine.stop().await;
+    report
+}
+
+impl CallEngine {
+    pub(crate) async fn run(
+        &self,
+        plan: Plan,
+        options: CallOptions,
+        mut control: CallControl,
+    ) -> Result<CallReport> {
+        let inner = self.inner.as_ref();
+        let _one_call_at_a_time = if options.concurrent {
+            None
+        } else {
+            match control.until_hangup(inner.gate.lock()).await {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    if let Plan::Incoming(incoming) = &plan {
+                        inner.unregister_route(incoming.links.call_id());
+                        if let Some(call_leg) = incoming.attached.links.get("callLeg") {
+                            let signaling = inner.signaling(Timeline::new(options.trace));
+                            let _ = signaling.decline(call_leg).await;
+                        }
+                    }
+                    let mut state = CallState::Idle;
+                    advance(&mut state, CallSignal::Dial, &control);
+                    advance(&mut state, CallSignal::LocalLeave, &control);
+                    return Ok(CallReport::default());
+                }
+            }
+        };
+        let timeline = Timeline::new(options.trace);
+        let stay_awake = crate::awake::StayAwake::new();
+        timeline.record(
+            "stay awake",
+            if stay_awake.holding() {
+                "system and display kept awake"
+            } else {
+                "not available"
+            },
+        );
+        let mut report = CallReport::default();
+        let mut state = CallState::Idle;
+        advance(&mut state, CallSignal::Dial, &control);
+        let mut live = Live::default();
+        let recording = Arc::new(Mutex::new(Recording::default()));
+        let outcome = drive(
+            inner,
+            &options,
+            &timeline,
+            &recording,
+            plan,
+            &mut live,
+            &mut control,
+            &mut state,
+            &mut report,
+        )
+        .await;
+        let failure = match outcome {
+            Ok(()) => None,
+            Err(Error::Cancelled) => {
+                advance(&mut state, CallSignal::LocalLeave, &control);
+                None
+            }
+            Err(error)
+                if accept_found_no_call(&error) && matches!(state, CallState::Connecting) =>
+            {
+                advance(&mut state, CallSignal::LocalLeave, &control);
+                None
+            }
+            Err(error) => {
+                advance(&mut state, CallSignal::Error(error.to_string()), &control);
+                Some(error)
+            }
+        };
+        dump_timeline(&options, &timeline, failure.as_ref());
+        let cancelled = live.cancel_leave
+            || matches!(
+                &state,
+                CallState::Ended {
+                    reason: crate::state::EndReason::Cancelled
+                }
+            );
+        tear_down(live, inner, &timeline, &mut report, cancelled).await;
+        let recording = recording.lock().await;
+        report.recorded_samples = recording.samples.len();
+        report.timeline = timeline.entries();
+        control.send(CallUpdate::Diagnostics(Box::new(CallDiagnostics::new(
+            &report,
+            timeline.sdp_summaries(),
+        ))));
+        if let Some(path) = &options.wav_path {
+            write_wav(path, &recording.samples)
+                .map_err(|error| Error::Webrtc(format!("wav: {error}")))?;
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(report),
+        }
+    }
+}
+
+/// Teams answers 404 when the caller already hung up. While we are still connecting
+/// that is a cancelled ring, not a failed call.
+pub(super) fn accept_found_no_call(error: &Error) -> bool {
+    let Error::Signaling(reason) = error else {
+        return false;
+    };
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("post acceptance")
+        && reason.contains("http 404")
+        && reason.contains("does not exist")
+}
+
+async fn setup_step<T, E>(
+    control: &mut CallControl,
+    step: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    Error: From<E>,
+{
+    setup_step_within(control, SETUP_STEP_TIMEOUT, step).await
+}
+
+async fn setup_step_within<T, E>(
+    control: &mut CallControl,
+    limit: Duration,
+    step: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    Error: From<E>,
+{
+    match control.until_hangup(timeout(limit, step)).await? {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Error::Signaling("Teams did not answer in time".into())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive(
+    inner: &Inner,
+    options: &CallOptions,
+    timeline: &Timeline,
+    recording: &Arc<Mutex<Recording>>,
+    plan: Plan,
+    live: &mut Live,
+    control: &mut CallControl,
+    state: &mut CallState,
+    report: &mut CallReport,
+) -> Result<()> {
+    let mut session = setup::prepare(inner, options, timeline, plan, live, control).await?;
+    loop {
+        match signaling_loop::promote_escalation(
+            &mut session,
+            inner,
+            options,
+            timeline,
+            recording,
+            live,
+            control,
+            state,
+            report,
+        )
+        .await?
+        {
+            setup::DriveStep::Stop => break,
+            setup::DriveStep::Next => continue,
+            setup::DriveStep::Stay => {}
+        }
+        let next_peer_deadline = session.next.as_ref().and_then(|pending| pending.deadline);
+        let glare_at = session.glare_resend.as_ref().map(|resend| resend.at);
+        let remote_set = session.remote_set;
+        let echo_add_pending = session.echo_add_pending;
+        let device_deadline = session.device_debounce.deadline();
+        let reconnect_deadline = session.reconnect_deadline;
+        let leave_at = session.leave_at;
+        let same_peer_deadline = session.same_peer_deadline;
+        let same_peer_grace_until = session.same_peer_grace_until;
+        let outgoing_deadline = session.outgoing_deadline;
+        let keep_alive_at = session.keep_alive_at;
+        let wake = tokio::select! {
+            Some(callback) = session.callbacks.recv() => DriveWake::Callback(callback),
+            Some(result) = session.echo_add_rx.recv(), if echo_add_pending => DriveWake::EchoAdd(result),
+            Some(event) = session.current.events.recv() => DriveWake::Peer(event),
+            Some(event) = next_peer_event(&mut session.next) => DriveWake::NextPeer(event),
+            command = control.recv() => DriveWake::Command(command),
+            _ = session.stats_tick.tick(), if remote_set => DriveWake::Stats,
+            Some(device_id) = session.device_changes.recv() => DriveWake::Device(device_id),
+            _ = sleep_until(device_deadline.unwrap_or_else(far_future)), if device_deadline.is_some() => {
+                DriveWake::DeviceSettle
+            }
+            _ = sleep_until(reconnect_deadline.unwrap_or_else(far_future)), if reconnect_deadline.is_some() => {
+                DriveWake::Reconnect
+            }
+            _ = sleep_until(leave_at.unwrap_or_else(far_future)), if leave_at.is_some() => DriveWake::Leave,
+            _ = sleep_until(next_peer_deadline.unwrap_or_else(far_future)), if next_peer_deadline.is_some() => {
+                DriveWake::NextPeerTimeout
+            }
+            _ = sleep_until(glare_at.unwrap_or_else(far_future)), if glare_at.is_some() => DriveWake::Glare,
+            _ = sleep_until(same_peer_deadline.unwrap_or_else(far_future)), if same_peer_deadline.is_some() => {
+                DriveWake::SamePeerTimeout
+            }
+            _ = sleep_until(same_peer_grace_until.unwrap_or_else(far_future)), if same_peer_grace_until.is_some() => {
+                DriveWake::SamePeerGrace
+            }
+            _ = sleep_until(outgoing_deadline.unwrap_or_else(far_future)), if outgoing_deadline.is_some() => {
+                DriveWake::OutgoingTimeout
+            }
+            _ = sleep_until(keep_alive_at.unwrap_or_else(far_future)), if keep_alive_at.is_some() => {
+                DriveWake::KeepAlive
+            }
+        };
+        let step = match wake {
+            DriveWake::Callback(callback) => {
+                signaling_loop::on_callback(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    callback,
+                )
+                .await?
+            }
+            DriveWake::EchoAdd(result) => {
+                signaling_loop::on_echo_add(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    result,
+                )
+                .await?
+            }
+            DriveWake::Peer(event) => {
+                signaling_loop::on_peer_event(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    event,
+                )
+                .await?
+            }
+            DriveWake::NextPeer(event) => {
+                signaling_loop::on_next_peer(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    event,
+                )
+                .await?
+            }
+            DriveWake::Command(command) => {
+                commands::on_command(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    command,
+                )
+                .await?
+            }
+            DriveWake::Stats => {
+                media_ticks::on_stats(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::Device(device_id) => {
+                media_ticks::on_device(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                    device_id,
+                )
+                .await?
+            }
+            DriveWake::DeviceSettle => {
+                media_ticks::on_device_settle(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::Reconnect => {
+                media_ticks::on_reconnect_timeout(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::Leave => {
+                media_ticks::on_leave(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::NextPeerTimeout => {
+                media_ticks::on_next_peer_timeout(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::Glare => {
+                media_ticks::on_glare(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::SamePeerTimeout => {
+                media_ticks::on_same_peer_timeout(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::SamePeerGrace => {
+                media_ticks::on_same_peer_grace(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::OutgoingTimeout => {
+                media_ticks::on_outgoing_timeout(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+            DriveWake::KeepAlive => {
+                media_ticks::on_keep_alive(
+                    &mut session,
+                    inner,
+                    options,
+                    timeline,
+                    recording,
+                    live,
+                    control,
+                    state,
+                    report,
+                )
+                .await?
+            }
+        };
+        match step {
+            setup::DriveStep::Stop => break,
+            setup::DriveStep::Next => continue,
+            setup::DriveStep::Stay => {}
+        }
+    }
+    if session.software_audio.is_some() {
+        timeline.record("software audio", "stopping before tear down");
+        drop(session.software_audio);
+    }
+    live.callbacks = Some(session.callbacks);
+    Ok(())
+}
+
+enum DriveWake {
+    Callback(TrouterCallback),
+    EchoAdd(Result<()>),
+    Peer(PeerEvent),
+    NextPeer(PeerEvent),
+    Command(Option<CallCommand>),
+    Stats,
+    Device(Option<String>),
+    DeviceSettle,
+    Reconnect,
+    Leave,
+    NextPeerTimeout,
+    Glare,
+    SamePeerTimeout,
+    SamePeerGrace,
+    OutgoingTimeout,
+    KeepAlive,
+}
+
+fn far_future() -> Instant {
+    Instant::now() + FAR_FUTURE
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_missing_call_on_accept_while_connecting_is_a_cancel() {
+        let gone = Error::Signaling(
+            "POST acceptance answered HTTP 404 {\"Message\":\"The requested call does not exist.\"}"
+                .into(),
+        );
+        assert!(accept_found_no_call(&gone));
+        let other = Error::Signaling("POST acceptance answered HTTP 500 boom".into());
+        assert!(!accept_found_no_call(&other));
+        let roster = Error::Signaling(
+            "POST roster answered HTTP 404 {\"Message\":\"The requested call does not exist.\"}"
+                .into(),
+        );
+        assert!(!accept_found_no_call(&roster));
+        assert!(!accept_found_no_call(&Error::Cancelled));
+    }
+
+    #[test]
+    fn gathering_settles_shortly_after_a_udp_relay_or_when_complete() {
+        assert!(!gathering_settled(false, None));
+        assert!(!gathering_settled(false, Some(Duration::from_millis(50))));
+        assert!(gathering_settled(false, Some(RELAY_SETTLE)));
+        assert!(gathering_settled(true, None));
+    }
+
+    #[tokio::test]
+    async fn a_hanging_setup_step_ends_on_cancel_or_after_the_step_timeout() {
+        let (handle, mut control) = crate::control::call_channel();
+        handle.commands.send(CallCommand::Hangup).unwrap();
+        let limit = Duration::from_millis(20);
+        let cancelled = setup_step_within(
+            &mut control,
+            limit,
+            std::future::pending::<std::result::Result<(), Error>>(),
+        )
+        .await;
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        let timed_out = setup_step_within(
+            &mut control,
+            limit,
+            std::future::pending::<std::result::Result<(), Error>>(),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(Error::Signaling(_))));
+    }
+
+    use super::*;
+
+    #[test]
+    fn an_echo_call_waits_for_the_echo_bot_before_it_counts_as_connected() {
+        let mut gate = CalleeGate::new(CallSpec::Echo.callee_count());
+        assert!(!gate.media_connected());
+        assert!(gate.callee_joined());
+    }
+
+    #[test]
+    fn only_a_conflict_answer_retries_a_recording_stop() {
+        assert!(recorder_busy(&Error::Signaling(
+            "recording command answered HTTP 409 no answer".into()
+        )));
+        assert!(!recorder_busy(&Error::Signaling(
+            "recording command answered HTTP 500 no answer".into()
+        )));
+        assert!(!recorder_busy(&Error::Cancelled));
+    }
+
+    #[test]
+    fn escalation_keeps_the_software_track_when_it_runs() {
+        assert_eq!(*pick_track(Some(&1), &0), 1);
+        assert_eq!(*pick_track(None, &0), 0);
+    }
+
+    #[test]
+    fn video_is_possible_once_connected_and_not_waiting_on_a_mixer_escalation() {
+        assert!(video_possible(true, Layout::OneToOne, MediaPath::Direct));
+        assert!(video_possible(true, Layout::Conference, MediaPath::Mixer));
+        assert!(!video_possible(true, Layout::OneToOne, MediaPath::Mixer));
+        assert!(!video_possible(
+            false,
+            Layout::Conference,
+            MediaPath::Direct
+        ));
+    }
+
+    #[test]
+    fn camera_does_not_start_while_a_peer_escalation_is_pending() {
+        assert!(camera_may_start(true, false, true));
+        assert!(!camera_may_start(true, true, true));
+        assert!(!camera_may_start(false, false, true));
+        assert!(!camera_may_start(true, false, false));
+    }
+
+    #[test]
+    fn a_camera_turned_on_before_media_connects_waits_for_it() {
+        assert!(camera_waits(true, false, false));
+        assert!(camera_waits(true, true, true));
+        assert!(!camera_waits(true, true, false));
+        assert!(!camera_waits(false, false, false));
+        assert!(!camera_waits(false, true, true));
+    }
+
+    #[test]
+    fn a_camera_turned_off_or_without_a_picture_is_never_left_waiting() {
+        // On while ringing with a working preview: it waits for media.
+        assert!(camera_pending_after(true, true, true));
+        // On while ringing but the camera is busy: nothing waits, the button shows off.
+        assert!(!camera_pending_after(true, true, false));
+        // Off while a peer escalation runs clears the wait, so the camera never starts later.
+        assert!(!camera_pending_after(
+            false,
+            camera_waits(false, true, true),
+            false
+        ));
+        assert!(!camera_pending_after(false, false, true));
+        // On once media runs goes straight to the camera line.
+        assert!(!camera_pending_after(true, false, true));
+    }
+
+    #[test]
+    fn the_camera_button_follows_the_capture_while_the_camera_waits() {
+        // A video call whose first preview failed waits with the button off. The user
+        // clicks the camera while ringing and the preview now runs: the button shows on,
+        // so the next click turns it off.
+        assert_eq!(waiting_camera_button(true, true), Some(true));
+        assert_eq!(waiting_camera_button(true, false), Some(false));
+        // Not waiting: the camera line branches set the button.
+        assert_eq!(waiting_camera_button(false, true), None);
+        assert_eq!(waiting_camera_button(false, false), None);
+    }
+
+    #[test]
+    fn a_queued_camera_starts_only_while_its_preview_runs() {
+        // A video call with a running preview starts its camera once media is connected.
+        assert!(camera_may_start(
+            queued_camera_holds(true, true),
+            false,
+            true
+        ));
+        // The preview stopped (device change failed) or never ran (setup preview failed):
+        // the button shows off, so nothing is queued and nothing starts.
+        assert!(!queued_camera_holds(true, false));
+        assert!(!camera_may_start(
+            queued_camera_holds(true, false),
+            false,
+            true
+        ));
+        assert!(!queued_camera_holds(false, true));
+    }
+
+    #[test]
+    fn leg_switch_keeps_mixer_control_links_when_renegotiation_omits_them() {
+        let mut media_links = BTreeMap::from([
+            (
+                "updateMediaDescriptions".to_owned(),
+                "https://m/update".to_owned(),
+            ),
+            (
+                "applyChannelParameters".to_owned(),
+                "https://m/apply".to_owned(),
+            ),
+            ("callLeg".to_owned(), "https://m/leg".to_owned()),
+        ]);
+        replace_leg_media_links(
+            &mut media_links,
+            &BTreeMap::from([("mediaAnswer".to_owned(), "https://m/answer".to_owned())]),
+        );
+        assert_eq!(
+            media_links
+                .get("updateMediaDescriptions")
+                .map(String::as_str),
+            Some("https://m/update")
+        );
+        assert_eq!(
+            media_links
+                .get("applyChannelParameters")
+                .map(String::as_str),
+            Some("https://m/apply")
+        );
+        assert_eq!(
+            media_links.get("mediaAnswer").map(String::as_str),
+            Some("https://m/answer")
+        );
+        replace_leg_media_links(
+            &mut media_links,
+            &BTreeMap::from([(
+                "updateMediaDescriptions".to_owned(),
+                "https://m/update-new".to_owned(),
+            )]),
+        );
+        assert_eq!(
+            media_links
+                .get("updateMediaDescriptions")
+                .map(String::as_str),
+            Some("https://m/update-new")
+        );
+    }
+
+    #[test]
+    fn keep_alive_fires_at_ninety_percent_of_the_interval() {
+        assert_eq!(keep_alive_period(Some(2700)), Duration::from_secs(2430));
+        assert_eq!(keep_alive_period(None), Duration::from_secs(2430));
+        assert_eq!(keep_alive_period(Some(10)), Duration::from_secs(54));
+    }
+
+    const BROWSER_OFFER: &str = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:1\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:2\r\na=recvonly\r\n";
+
+    fn directions(sdp: &str) -> Vec<String> {
+        crate::sdp::parse(sdp)
+            .unwrap()
+            .media
+            .iter()
+            .map(|line| line.direction().unwrap_or("none").to_owned())
+            .collect()
+    }
+
+    async fn local_offer(layout: Layout) -> Result<OfferedMedia> {
+        use libwebrtc::audio_source::native::NativeAudioSource;
+        use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+        let factory = devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 100);
+        let track = factory.create_audio_track("microphone", source);
+        let offer = create_offer(&peer, &factory, &track, layout, None).await;
+        peer.close();
+        offer
+    }
+
+    #[tokio::test]
+    async fn libwebrtc_accepts_its_own_offer_after_the_direction_rewrite() {
+        for layout in [Layout::OneToOne, Layout::Conference] {
+            if let Err(error) = local_offer(layout).await {
+                panic!("{layout:?}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_to_peer_offer_from_the_teams_client_gets_an_answer() {
+        use libwebrtc::audio_source::native::NativeAudioSource;
+        use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+        let factory = devices::shared_factory();
+        let peer = factory
+            .create_peer_connection(RtcConfiguration::default())
+            .unwrap();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 100);
+        let track = factory.create_audio_track("microphone", source);
+        let offer = include_str!("../../tests/fixtures/teams_p2p_offer.sdp");
+        let answered = answer_offer(
+            &peer,
+            Some(&track),
+            offer,
+            AnswerVideo::Receive,
+            None,
+            false,
+            None,
+        )
+        .await;
+        peer.close();
+        if let Err(error) = answered {
+            panic!("{error}");
+        }
+    }
+
+    #[test]
+    fn a_one_to_one_offer_has_audio_and_an_inactive_camera_until_the_camera_is_on() {
+        assert_eq!(
+            directions(&directions_for(
+                Layout::OneToOne,
+                false,
+                false,
+                false,
+                CAMERA_MID,
+                Some(ONE_TO_ONE_SHARE_MID),
+                false,
+                BROWSER_OFFER
+            )),
+            vec!["sendrecv", "inactive", "inactive"]
+        );
+        assert_eq!(
+            directions(&directions_for(
+                Layout::OneToOne,
+                false,
+                true,
+                false,
+                CAMERA_MID,
+                Some(ONE_TO_ONE_SHARE_MID),
+                false,
+                BROWSER_OFFER
+            )),
+            vec!["sendrecv", "sendrecv", "inactive"]
+        );
+        assert_eq!(
+            directions(&directions_for(
+                Layout::OneToOne,
+                false,
+                false,
+                true,
+                CAMERA_MID,
+                Some(ONE_TO_ONE_SHARE_MID),
+                false,
+                BROWSER_OFFER
+            )),
+            vec!["sendrecv", "inactive", "sendonly"]
+        );
+    }
+
+    #[test]
+    fn a_hold_silences_every_line_and_a_conference_offer_is_left_alone() {
+        for layout in [Layout::OneToOne, Layout::Conference] {
+            assert_eq!(
+                directions(&directions_for(
+                    layout,
+                    true,
+                    true,
+                    false,
+                    CAMERA_MID,
+                    None,
+                    false,
+                    BROWSER_OFFER
+                )),
+                vec!["inactive", "inactive", "inactive"]
+            );
+        }
+        assert_eq!(
+            directions_for(
+                Layout::Conference,
+                false,
+                true,
+                false,
+                CAMERA_MID,
+                None,
+                false,
+                BROWSER_OFFER
+            ),
+            BROWSER_OFFER
+        );
+    }
+
+    #[test]
+    fn a_hold_offer_body_is_inactive_on_every_teams_line_with_one_placeholder_candidate() {
+        let held = directions_for(
+            Layout::Conference,
+            true,
+            false,
+            false,
+            CAMERA_MID,
+            None,
+            false,
+            BROWSER_OFFER,
+        );
+        let mut numbers = || 7;
+        let signaled = to_teams_offer(&held, &offer_plan(), &mut numbers)
+            .unwrap()
+            .sdp;
+        assert_eq!(
+            directions(&signaled),
+            vec!["inactive", "inactive", "inactive"]
+        );
+        assert_eq!(signaled.matches("a=candidate:").count(), 1);
+    }
+
+    #[test]
+    fn a_move_into_the_meeting_you_are_already_in_is_ignored() {
+        let target = |thread: &str| MeetingTarget {
+            thread_id: thread.into(),
+            tenant_id: "t".into(),
+            organizer_id: "o".into(),
+            meeting_data: None,
+        };
+        assert!(is_own_meeting(
+            Some(&target("19:meeting_a@thread.v2")),
+            &target("19:meeting_a@thread.v2")
+        ));
+        assert!(!is_own_meeting(
+            Some(&target("19:meeting_a@thread.v2")),
+            &target("19:meeting_b@thread.v2")
+        ));
+        assert!(!is_own_meeting(None, &target("19:meeting_a@thread.v2")));
+    }
+
+    #[test]
+    fn a_video_call_names_the_video_modality_only_when_the_camera_sends() {
+        assert_eq!(accepted_modalities(false), vec!["Audio".to_owned()]);
+        assert_eq!(
+            accepted_modalities(true),
+            vec!["Audio".to_owned(), "Video".to_owned()]
+        );
+    }
+
+    #[test]
+    fn specs_map_to_invitation_targets() {
+        assert_eq!(CallSpec::Echo.target(), InviteTarget::Echo);
+        let people = CallSpec::People {
+            callees: vec![Callee {
+                mri: "8:orgid:b".into(),
+                display_name: "Bea".into(),
+            }],
+            thread_id: "19:t@thread.v2".into(),
+        };
+        assert!(people.is_people() && !people.is_meeting());
+        assert!(
+            matches!(people.target(), InviteTarget::People { thread_id, .. } if thread_id == "19:t@thread.v2")
+        );
+        let meeting = CallSpec::Meeting(MeetingTarget {
+            thread_id: "19:meeting@thread.v2".into(),
+            tenant_id: "t".into(),
+            organizer_id: "o".into(),
+            meeting_data: None,
+        });
+        assert!(meeting.is_meeting() && !meeting.is_people());
+    }
+}
